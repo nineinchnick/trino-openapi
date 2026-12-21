@@ -533,7 +533,9 @@ public class OpenApiClient
             return getPage(credentials, withCursor(table, cursorColumn.get(), next.get()), httpPath, pathParameters, false, revalidateCachedResponses);
         }
         // the link already has all query parameters, and the response handler checked that it points to the host of the base URI
-        return sendRequest(credentials, table, httpPath, URI.create(next.get()), getParameterValues(table, httpPath), revalidateCachedResponses, getBodyGenerator(table, httpPath), getResponseHandler(table, httpPath, false));
+        URI uri = URI.create(next.get());
+        logRequest(table, httpPath, uri, Map.of());
+        return sendRequest(credentials, table, httpPath, uri, getParameterValues(table, httpPath), revalidateCachedResponses, getBodyGenerator(table, httpPath), getResponseHandler(table, httpPath, false));
     }
 
     private OptionalLong getPageSize(OpenApiTableHandle table, HttpPath httpPath)
@@ -872,14 +874,40 @@ public class OpenApiClient
             }
             uriPath = uriPath.replace(format("{%s}", parameterName), value);
         }
+        Map<OpenApiColumn, Object> queryParameters = getFilterColumnValues(table, httpPath, ParameterLocation.QUERY, valueProvider);
         URI uri;
         try {
-            uri = buildUri(servers.getUri(httpPath), uriPath, getQueryParams(table, httpPath, valueProvider));
+            uri = buildUri(servers.getUri(httpPath), uriPath, getQueryParams(httpPath, queryParameters));
         }
         catch (URISyntaxException e) {
             throw new TrinoException(GENERIC_INTERNAL_ERROR, format("Failed to construct the API URL: %s", e));
         }
+        logRequest(table, httpPath, uri, queryParameters);
         return sendRequest(credentials, table, httpPath, uri, valueProvider, revalidateCachedResponses, bodyGenerator, responseHandler);
+    }
+
+    private void logRequest(OpenApiTableHandle table, HttpPath httpPath, URI uri, Map<OpenApiColumn, Object> queryParameters)
+    {
+        if (!log.isDebugEnabled()) {
+            return;
+        }
+        Pagination pagination = openApiSpec.getPaginations(table.getSchemaTableName()).getOrDefault(httpPath, Pagination.none());
+        String position = "";
+        String pageSize = "";
+        for (Map.Entry<OpenApiColumn, Object> entry : queryParameters.entrySet()) {
+            if (!(entry.getValue() instanceof Number value)) {
+                continue;
+            }
+            OpenApiColumn column = entry.getKey();
+            String name = column.getSourceName();
+            if (column.isPageNumber() || name.equals(pagination.offsetParam().orElse(null))) {
+                position = " " + name + "=" + value;
+            }
+            if (name.equals(pagination.limitParam().orElse(null))) {
+                pageSize = " " + name + "=" + value;
+            }
+        }
+        log.debug("%s %s%s%s", httpPath.method(), withoutQuery(uri), position, pageSize);
     }
 
     private <T> T sendRequest(
@@ -921,7 +949,6 @@ public class OpenApiClient
         }
 
         Request request = builder.build();
-        log.debug(request.toString());
         return retryPolicy.execute(
                 request,
                 isRead(table, httpPath),
@@ -1099,9 +1126,9 @@ public class OpenApiClient
         return new URI(uri.toString());
     }
 
-    private List<String> getQueryParams(OpenApiTableHandle table, HttpPath httpPath, Function<OpenApiColumn, Object> valueProvider)
+    private static List<String> getQueryParams(HttpPath httpPath, Map<OpenApiColumn, Object> queryParameters)
     {
-        return getFilterColumnValues(table, httpPath, ParameterLocation.QUERY, valueProvider).entrySet().stream()
+        return queryParameters.entrySet().stream()
                 .flatMap(entry -> getParameterStyle(entry.getKey(), httpPath, ParameterLocation.QUERY)
                         .serializeQueryParameter(entry.getKey().getSourceName(), toJsonNode(entry.getKey(), entry.getValue()))
                         .stream())
@@ -1467,15 +1494,14 @@ public class OpenApiClient
         @Override
         public ResultsPage handle(Request request, Response response)
         {
-            if (notFoundIsEmpty && response.getStatusCode() == HttpStatus.NOT_FOUND.code()) {
+            if (response.getStatusCode() == HttpStatus.NO_CONTENT.code() || (notFoundIsEmpty && response.getStatusCode() == HttpStatus.NOT_FOUND.code())) {
+                logResponse(response, OptionalLong.empty());
                 return new ResultsPage(List.of(), OptionalLong.empty(), OptionalLong.empty(), Optional.empty(), Optional.empty());
             }
             // like writes, reads can respond with other success codes, like 201 Created to a search sent as a POST
             if (HttpStatus.familyForStatusCode(response.getStatusCode()) != HttpStatus.Family.SUCCESSFUL) {
+                logResponse(response, OptionalLong.empty());
                 throw HttpRequestFailure.ErrorResponse.read(response);
-            }
-            if (response.getStatusCode() == HttpStatus.NO_CONTENT.code()) {
-                return new ResultsPage(List.of(), OptionalLong.empty(), OptionalLong.empty(), Optional.empty(), Optional.empty());
             }
             JsonNode jsonNode = readJson(request, response);
             failOnReportedError(request, response.getStatusCode(), jsonNode);
@@ -1492,7 +1518,7 @@ public class OpenApiClient
             try (CountingInputStream input = new CountingInputStream(response.getInputStream())) {
                 // the parser reads the body directly, so it's not held in memory as a string too, unless it's logged
                 JsonNode jsonNode = bodyLog.isDebugEnabled() ? readLoggedJson(response, input) : OBJECT_MAPPER.readTree(input);
-                log.debug("Received response code %d with %d bytes", response.getStatusCode(), input.getCount());
+                logResponse(response, OptionalLong.of(input.getCount()));
                 return jsonNode;
             }
             catch (JsonProcessingException ex) {
@@ -1799,6 +1825,21 @@ public class OpenApiClient
         }
     }
 
+    private static void logResponse(Response response, OptionalLong bytes)
+    {
+        if (!log.isDebugEnabled()) {
+            return;
+        }
+        int status = response.getStatusCode();
+        HttpStatus httpStatus = HttpStatus.fromStatusCode(status);
+        log.debug(
+                "%d%s%s %s",
+                status,
+                httpStatus == null ? "" : " " + httpStatus.reason(),
+                bytes.isPresent() ? " " + bytes.orElseThrow() + " bytes" : "",
+                CachingHttpClient.getCacheStatus());
+    }
+
     private static String describe(Request request)
     {
         return request.getMethod() + " " + withoutQuery(request.getUri());
@@ -1857,6 +1898,7 @@ public class OpenApiClient
         @Override
         public Void handle(Request request, Response response)
         {
+            logResponse(response, OptionalLong.empty());
             boolean retried = sent;
             sent = true;
             // the previous attempt could have deleted the resource before failing with a gateway error or a timeout
@@ -1868,7 +1910,6 @@ public class OpenApiClient
             if (HttpStatus.familyForStatusCode(response.getStatusCode()) != HttpStatus.Family.SUCCESSFUL) {
                 throw HttpRequestFailure.ErrorResponse.read(response);
             }
-            log.debug("Received response code %d", response.getStatusCode());
             // the body of a response to a write is not used, so it's read only to be logged
             if (bodyLog.isDebugEnabled()) {
                 bodyLog.debug("Received response code %d: %s", response.getStatusCode(), readBody(response));
