@@ -1416,6 +1416,43 @@ class TestOpenApiClientRequests
     }
 
     @Test
+    void testLogsQueryParametersOnlyWhenEnabled()
+            throws IOException
+    {
+        Logger logger = Logger.getLogger("trino-openapi-query-parameters");
+        java.util.logging.Level previousLevel = logger.getLevel();
+        ByteArrayOutputStream output = new ByteArrayOutputStream();
+        StreamHandler handler = new StreamHandler(output, new SimpleFormatter());
+        handler.setLevel(FINE);
+        logger.addHandler(handler);
+        try {
+            logger.setLevel(java.util.logging.Level.INFO);
+            assertThat(getRows(newConfig(), "items", "hidden")).isEmpty();
+
+            logger.setLevel(FINE);
+            OpenApiConfig config = newConfig()
+                    .setBaseUri(URI.create(baseUri + "/v1?api-version=2"))
+                    .setAuthenticationType(AuthenticationType.HTTP)
+                    .setAuthenticationScheme(AuthenticationScheme.BEARER)
+                    .setBearerToken("test-token");
+            assertThat(getRows(config, "items", "a & b")).isEmpty();
+
+            responses.add(respond(200, "{\"results\":[{\"id\":1}]}", "Link", "</paged?tag=a&tag=b&cursor=c%2Bd>; rel=\"next\""));
+            responses.add(respond(200, "{\"results\":[{\"id\":2}]}"));
+            assertThat(getRows(newConfig(LINK_SPEC), "paged", null)).hasSize(2);
+        }
+        finally {
+            logger.setLevel(previousLevel);
+            logger.removeHandler(handler);
+            handler.close();
+        }
+        assertThat(output.toString(UTF_8))
+                .contains("GET " + baseUri + "/v1/items?api-version=2&secret=a%20%26%20b")
+                .contains("GET " + baseUri + "/paged?tag=a&tag=b&cursor=c%2Bd")
+                .doesNotContain("hidden", "test-token");
+    }
+
+    @Test
     void testReadsResponsesWithLoggedBodies()
             throws IOException
     {

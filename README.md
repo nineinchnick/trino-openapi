@@ -1450,7 +1450,21 @@ server returned `304 Not Modified` and the connector reused the cached response.
 `CACHE_MISS` means the server supplied the response. `CACHE_BYPASS` means the
 cache was disabled or the request skipped it.
 
-The logger also shows the size of request bodies. The bodies themselves,
+To check which filters the connector sends to the API, enable the separate
+`trino-openapi-query-parameters` logger in `log.properties`. **Query strings
+can contain credentials, personal data, and pagination cursors.** Enable this
+logger only while troubleshooting.
+
+```properties
+trino-openapi-query-parameters=DEBUG
+```
+
+For requests with a query string, this logger shows the method and URL with
+all query parameters in their original encoded form, including repeated
+parameters and those from next-page links. The connector logs the URL before
+authentication adds credentials. This logger works independently of `pl.net.was`.
+
+The `pl.net.was` logger also shows the size of request bodies. The bodies themselves,
 including error responses, are logged at the `DEBUG` level of
 the separate `trino-openapi-bodies` logger, because they can contain credentials
 and personal data:
