@@ -165,6 +165,7 @@ public class OpenApiClient
     // request and response bodies can contain credentials and personal data, so they're logged only when this logger,
     // which is not a child of the connector's package, is enabled on purpose
     private static final Logger bodyLog = Logger.get("trino-openapi-bodies");
+    private static final Logger queryParameterLog = Logger.get("trino-openapi-query-parameters");
     // small decimals would otherwise be written in the scientific notation, like 1E-8, which some servers can't parse
     private static final ObjectMapper OBJECT_MAPPER = JsonMapper.builder()
             .enable(StreamWriteFeature.WRITE_BIGDECIMAL_AS_PLAIN)
@@ -535,7 +536,15 @@ public class OpenApiClient
         // the link already has all query parameters, and the response handler checked that it points to the host of the base URI
         URI uri = URI.create(next.get());
         logRequest(table, httpPath, uri, Map.of());
-        return sendRequest(credentials, table, httpPath, uri, getParameterValues(table, httpPath), revalidateCachedResponses, getBodyGenerator(table, httpPath), getResponseHandler(table, httpPath, false));
+        return sendRequest(
+                credentials,
+                table,
+                httpPath,
+                uri,
+                getParameterValues(table, httpPath),
+                revalidateCachedResponses,
+                getBodyGenerator(table, httpPath),
+                getResponseHandler(table, httpPath, false));
     }
 
     private OptionalLong getPageSize(OpenApiTableHandle table, HttpPath httpPath)
@@ -888,6 +897,9 @@ public class OpenApiClient
 
     private void logRequest(OpenApiTableHandle table, HttpPath httpPath, URI uri, Map<OpenApiColumn, Object> queryParameters)
     {
+        if (queryParameterLog.isDebugEnabled() && uri.getRawQuery() != null) {
+            queryParameterLog.debug("%s %s?%s", httpPath.method(), withoutQuery(uri), uri.getRawQuery());
+        }
         if (!log.isDebugEnabled()) {
             return;
         }
