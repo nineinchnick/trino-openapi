@@ -1433,9 +1433,25 @@ from errors in the connector:
 Only the first 64 KiB of an error response are read, and `errorPath` is ignored
 for longer responses.
 
-The `DEBUG` level of the `pl.net.was` logger logs every request, with the URL
-without its query string, and the size of request and response bodies. The
-bodies themselves, including error responses, are logged at the `DEBUG` level of
+At `DEBUG`, the `pl.net.was` logger shows the HTTP method and URL without the
+query string. It lists numeric page numbers, offsets, and page sizes separately
+when the connector sends them as query parameters declared in the pagination
+settings. It omits cursors and query parameters from next-page links.
+
+```text
+GET https://api.github.com/repos/trinodb/trino/pulls page=42 per_page=100
+200 OK 456803 bytes CACHE_HIT
+```
+
+The response line shows the status the connector received and, for JSON, the
+number of bytes it read after decompression. `CACHE_HIT` means the cache served
+a fresh response without contacting the server. `CACHE_REVALIDATED` means the
+server returned `304 Not Modified` and the connector reused the cached response.
+`CACHE_MISS` means the server supplied the response. `CACHE_BYPASS` means the
+cache was disabled or the request skipped it.
+
+The logger also shows the size of request bodies. The bodies themselves,
+including error responses, are logged at the `DEBUG` level of
 the separate `trino-openapi-bodies` logger, because they can contain credentials
 and personal data:
 

@@ -59,6 +59,9 @@ import java.util.Map;
 import java.util.Queue;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.logging.Logger;
+import java.util.logging.SimpleFormatter;
+import java.util.logging.StreamHandler;
 import java.util.stream.Stream;
 import java.util.zip.GZIPOutputStream;
 
@@ -85,6 +88,7 @@ import static java.util.Objects.requireNonNullElse;
 import static java.util.concurrent.TimeUnit.MILLISECONDS;
 import static java.util.concurrent.TimeUnit.MINUTES;
 import static java.util.function.Function.identity;
+import static java.util.logging.Level.FINE;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.jupiter.api.TestInstance.Lifecycle.PER_CLASS;
@@ -1357,6 +1361,58 @@ class TestOpenApiClientRequests
         responses.add(respondGzip(200, body));
 
         assertThat(getRows(newConfig().setMaxResponseSize(DataSize.ofBytes(body.length())), "items", null)).hasSize(1000);
+    }
+
+    @Test
+    void testLogsPaginationAndCacheStatus()
+            throws IOException
+    {
+        String spec = PAGED_SPEC.replace("      parameters:\n",
+                        """
+                        parameters:
+                          - name: per_page
+                            in: query
+                            schema:
+                              type: integer
+                          - name: secret
+                            in: query
+                            schema:
+                              type: string
+                        """.indent(6))
+                .replace("pageParam: page", "pageParam: page\n        limitParam: per_page\n        parameterDefaults: {per_page: 1}");
+        OpenApiConfig config = newConfig(spec)
+                .setHttpCacheDirectory(Files.createTempDirectory(tempDir, "cache").toString());
+        String body = "{\"results\":[{\"id\":1}],\"total\":\"2\"}";
+        responses.add(respond(200, body, "Cache-Control", "max-age=60"));
+        responses.add(respond(200, body, "ETag", "\"v1\""));
+        responses.add(exchange -> {
+            exchange.sendResponseHeaders(304, -1);
+            exchange.close();
+        });
+
+        Logger logger = Logger.getLogger(OpenApiRecordSetProvider.class.getName());
+        java.util.logging.Level previousLevel = logger.getLevel();
+        ByteArrayOutputStream output = new ByteArrayOutputStream();
+        StreamHandler handler = new StreamHandler(output, new SimpleFormatter());
+        handler.setLevel(FINE);
+        logger.addHandler(handler);
+        logger.setLevel(FINE);
+        try {
+            assertThat(getRows(config, "paged", "s3cr3t")).hasSize(2);
+            assertThat(getRows(config, "paged", "s3cr3t")).hasSize(2);
+            responses.add(respond(200, body.replace("\"2\"", "\"1\"")));
+            assertThat(getRows(newConfig(OFFSET_SPEC), "paged", null)).hasSize(1);
+        }
+        finally {
+            logger.setLevel(previousLevel);
+            logger.removeHandler(handler);
+            handler.close();
+        }
+        assertThat(requestCount).hasValue(4);
+        assertThat(output.toString(UTF_8))
+                .contains("GET " + baseUri + "/paged", " page=1", " page=2", " per_page=1", " offset=0")
+                .containsSubsequence("200 OK " + body.length() + " bytes CACHE_MISS", "CACHE_MISS", "CACHE_HIT", "CACHE_REVALIDATED", "CACHE_BYPASS")
+                .doesNotContain("s3cr3t", "secret", body);
     }
 
     @Test

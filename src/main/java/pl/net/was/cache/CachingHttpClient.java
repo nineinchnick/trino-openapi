@@ -39,6 +39,8 @@ public class CachingHttpClient
     private static final Set<String> CACHEABLE_METHODS = Set.of("GET", "HEAD");
     private static final Set<Integer> CACHEABLE_STATUS_CODES = Set.of(200, 203, 404, 410);
     private static final int NOT_MODIFIED = 304;
+    // The response handler may see a decompressed response instead of the one returned by the cache.
+    private static final ScopedValue<String> CACHE_STATUS = ScopedValue.newInstance();
 
     private final HttpClient delegate;
     private final HttpCache cache;
@@ -49,6 +51,11 @@ public class CachingHttpClient
         this.delegate = requireNonNull(delegate, "delegate is null");
         this.cache = requireNonNull(cache, "cache is null");
         this.clock = requireNonNull(clock, "clock is null");
+    }
+
+    public static String getCacheStatus()
+    {
+        return CACHE_STATUS.orElse("CACHE_BYPASS");
     }
 
     @Override
@@ -65,7 +72,8 @@ public class CachingHttpClient
         Optional<CachedResponse> stored = cache.get(request)
                 .filter(response -> response.matches(request));
         if (stored.isPresent() && !requestCacheControl.noCache() && stored.get().isFresh(clock.millis())) {
-            return responseHandler.handle(request, stored.get().toResponse(clock.millis()));
+            return ScopedValue.where(CACHE_STATUS, "CACHE_HIT")
+                    .call(() -> responseHandler.handle(request, stored.get().toResponse(clock.millis())));
         }
 
         Request outgoingRequest = stored
@@ -85,7 +93,8 @@ public class CachingHttpClient
         if (response.statusCode() == NOT_MODIFIED && stored.isPresent()) {
             CachedResponse revalidated = stored.get().revalidated(response.headers(), requestTime, responseTime);
             cache.put(request, revalidated);
-            return responseHandler.handle(request, revalidated.toResponse(clock.millis()));
+            return ScopedValue.where(CACHE_STATUS, "CACHE_REVALIDATED")
+                    .call(() -> responseHandler.handle(request, revalidated.toResponse(clock.millis())));
         }
         if (isStorable(response)) {
             cache.put(request, CachedResponse.fromResponse(request, response, requestTime, responseTime));
@@ -93,7 +102,8 @@ public class CachingHttpClient
         else if (stored.isPresent() && replacesStoredResponse(response.statusCode())) {
             cache.remove(request);
         }
-        return responseHandler.handle(request, response);
+        return ScopedValue.where(CACHE_STATUS, "CACHE_MISS")
+                .call(() -> responseHandler.handle(request, response));
     }
 
     @Override
