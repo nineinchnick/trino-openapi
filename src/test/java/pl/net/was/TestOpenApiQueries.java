@@ -227,7 +227,7 @@ public class TestOpenApiQueries
     }
 
     @Test
-    public void explainTopN()
+    public synchronized void explainTopN()
     {
         assertExplain(
                 "EXPLAIN SELECT name FROM fastapi.default.counted_items ORDER BY price DESC LIMIT 1",
@@ -853,7 +853,7 @@ public class TestOpenApiQueries
     }
 
     @Test
-    public void refusePredicatesPushedDownAgainAfterLimit()
+    public synchronized void refusePredicatesPushedDownAgainAfterLimit()
     {
         // the limit applies to rows before the second filter, so Trino applies it instead
         assertExplain(
@@ -1538,6 +1538,98 @@ public class TestOpenApiQueries
         assertQueryFails(
                 "SELECT * FROM fastapi.default.retired_items",
                 "Request GET http://[^ ?]+/retired_items for operation list_retired_items_retired_items_get failed with HTTP 404: \"Not Found\"");
+    }
+
+    @Test
+    public void tableStatistics()
+    {
+        // single-object endpoint returns row_count = 1 without probing
+        assertQuery(
+                "SHOW STATS FOR fastapi.default.request_encoding",
+                "VALUES " +
+                        "('accept_encoding', CAST(NULL AS double), CAST(NULL AS double), CAST(NULL AS double), CAST(NULL AS double), CAST(NULL AS varchar), CAST(NULL AS varchar)), " +
+                        "(NULL, NULL, NULL, NULL, 1.0, NULL, NULL)");
+
+        // list endpoints with totalResultsPath or totalPagesPath probe for live row counts
+        assertThat(showStatsRowCount(getSession(), "SHOW STATS FOR fastapi.default.total_pages_items")).isEqualTo(2.0);
+        assertThat(showStatsRowCount(getSession(), "SHOW STATS FOR fastapi.default.offset_items")).isEqualTo(2.0);
+
+        assertCountedItemsStatsRequests();
+
+        // missing required path parameter does not probe, and returns enum and non-null column stats
+        Map<String, List<Object>> petStats = showStatsByColumn(getSession(), "SHOW STATS FOR petstore.default.pet");
+        assertThat(petStats.get("name").get(3)).isEqualTo(0.0);
+        assertThat(petStats.get("status").get(2)).isEqualTo(3.0);
+        assertThat(petStats.get(null).get(4)).isNull();
+
+        Map<String, List<Object>> singlePetStats = showStatsByColumn(getSession(), "SHOW STATS FOR (SELECT * FROM petstore.default.pet WHERE pet_id = 1)");
+        assertThat(singlePetStats.get("pet_id")).containsExactly("pet_id", null, 1.0, 0.0, null, "1", "1");
+        assertThat(singlePetStats.get(null).get(4)).isEqualTo(1.0);
+
+        // non-orderable MAP predicate must not fail statistics calculation even with ignore_stats_calculator_failures=false
+        Session strictStats = Session.builder(getSession())
+                .setSystemProperty("ignore_stats_calculator_failures", "false")
+                .build();
+        Map<String, List<Object>> mapStats = showStatsByColumn(
+                strictStats,
+                "SHOW STATS FOR (SELECT labels FROM echo.default.echo_map WHERE labels = MAP(ARRAY['a'], ARRAY[1]))");
+        assertThat(mapStats.get("labels").get(2)).isEqualTo(1.0);
+        assertThat(mapStats.get("labels").get(3)).isEqualTo(0.0);
+        assertThat(mapStats.get(null).get(4)).isEqualTo(1.0);
+
+        assertSynchronizedStats(strictStats);
+    }
+
+    private synchronized void assertSynchronizedStats(Session strictStats)
+    {
+        // inexact range pushdown keeps residual FilterNode selectivity without over-narrowing scan range
+        Map<String, List<Object>> inexactRangeStats = showStatsByColumn(
+                strictStats,
+                "SHOW STATS FOR (SELECT id, updated_at FROM fastapi.default.paged_changes WHERE updated_at >= TIMESTAMP '2024-01-02 00:00:00')");
+        assertThat(inexactRangeStats.get("updated_at").get(5)).isEqualTo("2024-01-02 00:00:00.000");
+
+        // empty filtered result normalizes row_count to 0
+        assertThat(showStatsRowCount(strictStats, "SHOW STATS FOR (SELECT * FROM fastapi.default.counted_items WHERE name = 'Missing')")).isEqualTo(0.0);
+    }
+
+    private synchronized void assertCountedItemsStatsRequests()
+    {
+        long requestsBefore = (long) getCountedItemsRequests().getField(0);
+        assertThat(showStatsRowCount(getSession(), "SHOW STATS FOR fastapi.default.counted_items")).isEqualTo(2.0);
+        assertThat((long) getCountedItemsRequests().getField(0)).isEqualTo(requestsBefore + 1);
+        assertThat(showStatsRowCount(getSession(), "SHOW STATS FOR (SELECT * FROM fastapi.default.counted_items WHERE name = 'Plumbus')")).isEqualTo(1.0);
+        assertExplain(
+                "EXPLAIN SELECT name FROM fastapi.default.counted_items",
+                "Estimates: \\{rows: 2 \\(");
+
+        // single-object path selected by item_id computes row_count without sending HTTP requests
+        requestsBefore = (long) getCountedItemsRequests().getField(0);
+        assertThat(showStatsRowCount(getSession(), "SHOW STATS FOR (SELECT * FROM fastapi.default.counted_items WHERE item_id = 1)")).isEqualTo(1.0);
+        assertThat(showStatsRowCount(getSession(), "SHOW STATS FOR (SELECT * FROM fastapi.default.counted_items WHERE item_id IN (1, 2))")).isEqualTo(2.0);
+        assertThat((long) getCountedItemsRequests().getField(0)).isEqualTo(requestsBefore);
+
+        // disabling probing avoids HTTP requests while keeping spec-derived column stats
+        Map<String, List<Object>> disabledStats = showStatsByColumn(
+                withSession("table_statistics_probe_enabled", "false"),
+                "SHOW STATS FOR fastapi.default.counted_items");
+        assertThat(disabledStats.get("id").get(3)).isEqualTo(0.0);
+        assertThat(disabledStats.get("price").get(3)).isEqualTo(0.0);
+        assertThat(disabledStats.get(null).get(4)).isNull();
+        assertThat((long) getCountedItemsRequests().getField(0)).isEqualTo(requestsBefore);
+    }
+
+    private Double showStatsRowCount(Session session, String showStatsSql)
+    {
+        return (Double) showStatsByColumn(session, showStatsSql).get(null).get(4);
+    }
+
+    private Map<String, List<Object>> showStatsByColumn(Session session, String showStatsSql)
+    {
+        Map<String, List<Object>> stats = new HashMap<>();
+        for (MaterializedRow row : getQueryRunner().execute(withMaxRunTime(session), showStatsSql).getMaterializedRows()) {
+            stats.put((String) row.getField(0), row.getFields());
+        }
+        return stats;
     }
 
     private List<Object> selectNumbers(long id, String columns)

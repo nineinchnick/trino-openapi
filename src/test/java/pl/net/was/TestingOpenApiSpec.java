@@ -13,8 +13,13 @@
  */
 package pl.net.was;
 
+import io.airlift.http.client.Request;
+import io.airlift.http.client.Response;
 import io.airlift.http.client.testing.TestingHttpClient;
+import io.trino.spi.catalog.CatalogName;
+import pl.net.was.authentication.Authentication;
 import pl.net.was.authentication.CatalogCredentials;
+import pl.net.was.authentication.ExtraCredentialProvider;
 
 public final class TestingOpenApiSpec
 {
@@ -23,8 +28,32 @@ public final class TestingOpenApiSpec
     // specs of most tests are files, which are read without the HTTP client
     public static OpenApiSpec createSpec(OpenApiConfig config)
     {
-        return new OpenApiSpec(config, new CatalogCredentials(config), new TestingHttpClient(request -> {
-            throw new AssertionError("Unexpected request to " + request.getUri());
-        }));
+        return new OpenApiSpec(config, new CatalogCredentials(config), new TestingHttpClient(TestingOpenApiSpec::unexpectedRequest));
+    }
+
+    public static OpenApiMetadata createMetadata(OpenApiConfig config, OpenApiSpec spec)
+    {
+        return createMetadata(config, spec, TestingOpenApiSpec::unexpectedRequest);
+    }
+
+    public static OpenApiMetadata createMetadata(OpenApiConfig config, OpenApiSpec spec, TestingHttpClient.Processor processor)
+    {
+        TestingHttpClient httpClient = new TestingHttpClient(processor);
+        OpenApiServers servers = new OpenApiServers(config, spec);
+        OpenApiClient client = new OpenApiClient(
+                config,
+                new CatalogName("test"),
+                httpClient,
+                new Authentication(new CatalogCredentials(config), spec, servers, httpClient),
+                new CatalogCredentials(config),
+                new ExtraCredentialProvider(config),
+                spec,
+                servers);
+        return new OpenApiMetadata(spec, client, config);
+    }
+
+    public static Response unexpectedRequest(Request request)
+    {
+        throw new AssertionError("Unexpected request to " + request.getUri());
     }
 }

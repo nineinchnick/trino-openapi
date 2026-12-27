@@ -195,6 +195,7 @@ public class OpenApiSpec
     private final Map<String, Map<HttpPath, JsonPointer>> errorPointers;
     private final Map<String, Map<HttpPath, JsonPointer>> resultsPointers;
     private final Map<String, Map<HttpPath, Pagination>> paginations;
+    private final Map<String, Map<HttpPath, OperationStatistics>> operationStatistics;
     private final Set<SchemaTableName> schemaTableNames;
     private final Set<String> schemaNames;
 
@@ -260,6 +261,7 @@ public class OpenApiSpec
         ImmutableMap.Builder<String, Map<HttpPath, JsonPointer>> errorPointers = ImmutableMap.builder();
         ImmutableMap.Builder<String, Map<HttpPath, JsonPointer>> resultsPointers = ImmutableMap.builder();
         ImmutableMap.Builder<String, Map<HttpPath, Pagination>> paginations = ImmutableMap.builder();
+        ImmutableMap.Builder<String, Map<HttpPath, OperationStatistics>> operationStatistics = ImmutableMap.builder();
         for (Map.Entry<String, List<Map.Entry<String, PathItem>>> groupEntry : pathGroups.entrySet()) {
             List<PathItem> pathItems = groupEntry.getValue().stream()
                     .map(Map.Entry::getValue)
@@ -272,9 +274,12 @@ public class OpenApiSpec
                         tableName,
                         mergeColumns(getColumns(pathItems.getFirst(), firstEntry.getKey()))));
                 Map<SqlOperation, List<HttpPath>> tablePaths = operationPaths(firstEntry.getValue(), firstEntry.getKey());
+                Map<HttpPath, JsonPointer> tableResultsPointers = resultsPointers(firstEntry.getValue(), firstEntry.getKey());
+                Map<HttpPath, Pagination> tablePaginations = paginations(firstEntry.getValue(), firstEntry.getKey());
                 errorPointers.put(tableName, errorPointers(firstEntry.getValue(), firstEntry.getKey()));
-                resultsPointers.put(tableName, resultsPointers(firstEntry.getValue(), firstEntry.getKey()));
-                paginations.put(tableName, paginations(firstEntry.getValue(), firstEntry.getKey()));
+                resultsPointers.put(tableName, tableResultsPointers);
+                paginations.put(tableName, tablePaginations);
+                operationStatistics.put(tableName, operationStatistics(firstEntry.getValue(), firstEntry.getKey(), tableResultsPointers, tablePaginations));
                 handles.put(tableName, tableHandle(tableName, tablePaths, specHash));
                 continue;
             }
@@ -284,6 +289,7 @@ public class OpenApiSpec
             Map<HttpPath, JsonPointer> baseErrorPointers = errorPointers(baseEntry.getValue(), baseEntry.getKey());
             Map<HttpPath, JsonPointer> baseResultsPointers = resultsPointers(baseEntry.getValue(), baseEntry.getKey());
             Map<HttpPath, Pagination> basePaginations = paginations(baseEntry.getValue(), baseEntry.getKey());
+            Map<HttpPath, OperationStatistics> baseOperationStatistics = operationStatistics(baseEntry.getValue(), baseEntry.getKey(), baseResultsPointers, basePaginations);
             // treat all combinations of path params as primary keys, which means every path with params is mapped to a separate table,
             // but combine it with columns from the base path
             groupEntry.getValue().stream()
@@ -304,17 +310,23 @@ public class OpenApiSpec
                                         Map.Entry::getKey,
                                         Map.Entry::getValue,
                                         (x, y) -> Stream.concat(x.stream(), y.stream()).distinct().collect(toImmutableList())));
+                        Map<HttpPath, JsonPointer> entryResultsPointers = resultsPointers(entry.getValue(), entry.getKey());
+                        Map<HttpPath, Pagination> entryPaginations = paginations(entry.getValue(), entry.getKey());
                         errorPointers.put(tableName, Stream.concat(
                                         baseErrorPointers.entrySet().stream(),
                                         errorPointers(entry.getValue(), entry.getKey()).entrySet().stream())
                                 .collect(toImmutableMap(Map.Entry::getKey, Map.Entry::getValue)));
                         resultsPointers.put(tableName, Stream.concat(
                                         baseResultsPointers.entrySet().stream(),
-                                        resultsPointers(entry.getValue(), entry.getKey()).entrySet().stream())
+                                        entryResultsPointers.entrySet().stream())
                                 .collect(toImmutableMap(Map.Entry::getKey, Map.Entry::getValue)));
                         paginations.put(tableName, Stream.concat(
                                         basePaginations.entrySet().stream(),
-                                        paginations(entry.getValue(), entry.getKey()).entrySet().stream())
+                                        entryPaginations.entrySet().stream())
+                                .collect(toImmutableMap(Map.Entry::getKey, Map.Entry::getValue)));
+                        operationStatistics.put(tableName, Stream.concat(
+                                        baseOperationStatistics.entrySet().stream(),
+                                        operationStatistics(entry.getValue(), entry.getKey(), entryResultsPointers, entryPaginations).entrySet().stream())
                                 .collect(toImmutableMap(Map.Entry::getKey, Map.Entry::getValue)));
 
                         handles.put(tableName, tableHandle(tableName, tablePaths, specHash));
@@ -335,6 +347,7 @@ public class OpenApiSpec
         this.errorPointers = errorPointers.buildOrThrow();
         this.resultsPointers = resultsPointers.buildOrThrow();
         this.paginations = paginations.buildOrThrow();
+        this.operationStatistics = operationStatistics.buildOrThrow();
         this.schemaTableNames = this.handles.values().stream()
                 .map(OpenApiTableHandle::getSchemaTableName)
                 .collect(toImmutableSet());
@@ -814,6 +827,65 @@ public class OpenApiSpec
     public Map<HttpPath, Pagination> getPaginations(SchemaTableName name)
     {
         return paginations.get(requireTableName(name));
+    }
+
+    public OptionalLong getFixedRowCount(SchemaTableName name, HttpPath httpPath)
+    {
+        OperationStatistics stats = operationStatistics.get(requireTableName(name)).get(httpPath);
+        if (stats == null) {
+            return OptionalLong.empty();
+        }
+        return stats.fixedRowCount();
+    }
+
+    public boolean isReadOnlyOperation(HttpPath httpPath)
+    {
+        return getOperation(httpPath)
+                .map(op -> getSqlOperations(httpPath, op).equals(Set.of(SqlOperation.SELECT)))
+                .orElse(false);
+    }
+
+    public boolean hasResponseField(SchemaTableName name, HttpPath httpPath, OpenApiColumn column)
+    {
+        OperationStatistics stats = operationStatistics.get(requireTableName(name)).get(httpPath);
+        if (stats == null) {
+            return false;
+        }
+        if (column.getPlainValuePaths().contains(httpPath)) {
+            return stats.plainValueSchema()
+                    .filter(typeTuple -> typeTuple.type().equals(column.getType()))
+                    .isPresent();
+        }
+        return !findMatchingSchemas(stats.responseSchemas(), column.getSourceName(), column.getType()).isEmpty();
+    }
+
+    public List<Schema<?>> getSelectColumnSchemas(SchemaTableName name, HttpPath httpPath, OpenApiColumn column)
+    {
+        OperationStatistics stats = operationStatistics.get(requireTableName(name)).get(httpPath);
+        if (stats == null) {
+            return List.of();
+        }
+        if (column.getPlainValuePaths().contains(httpPath)) {
+            return stats.plainValueSchema()
+                    .filter(typeTuple -> typeTuple.type().equals(column.getType()))
+                    .<List<Schema<?>>>map(typeTuple -> List.of(typeTuple.schema()))
+                    .orElse(List.of());
+        }
+        if (!column.isRequestOnly()) {
+            List<Schema<?>> responseSchemas = findMatchingSchemas(stats.responseSchemas(), column.getSourceName(), column.getType());
+            if (!responseSchemas.isEmpty()) {
+                return responseSchemas;
+            }
+        }
+        return findMatchingSchemas(stats.parameterSchemas(), column.getParameterName(httpPath), column.getType());
+    }
+
+    private static List<Schema<?>> findMatchingSchemas(ListMultimap<String, TypeTuple> schemas, String name, Type type)
+    {
+        return schemas.get(name).stream()
+                .filter(typeTuple -> typeTuple.type().equals(type))
+                .<Schema<?>>map(TypeTuple::schema)
+                .toList();
     }
 
     private String requireTableName(SchemaTableName name)
@@ -2702,6 +2774,173 @@ public class OpenApiSpec
     {
         return rateLimitHeaders;
     }
+
+    private Map<HttpPath, OperationStatistics> operationStatistics(
+            PathItem pathItem,
+            String path,
+            Map<HttpPath, JsonPointer> resultsPointers,
+            Map<HttpPath, Pagination> paginations)
+    {
+        ImmutableMap.Builder<HttpPath, OperationStatistics> result = ImmutableMap.builder();
+        pathItem.readOperationsMap().forEach((method, op) -> {
+            HttpPath httpPath = new HttpPath(method, path);
+            if (!getSqlOperations(httpPath, op).contains(SqlOperation.SELECT)) {
+                return;
+            }
+            Map<String, String> specExtension = op.getExtensions() == null
+                    ? ImmutableMap.of()
+                    : getMapOfStrings(requireNonNullElse(
+                    op.getExtensions().get(SPEC_EXTENSION),
+                    requireNonNullElse(op.getExtensions().get(LEGACY_SPEC_EXTENSION), ImmutableMap.of())));
+            JsonPointer resultsPointer = resultsPointers.getOrDefault(httpPath, JsonPointer.empty());
+            Pagination pagination = paginations.getOrDefault(httpPath, Pagination.none());
+            boolean isPaginated = specExtension.containsKey(PAGINATION_PAGE_PARAM)
+                    || pagination.cursorParam().isPresent()
+                    || pagination.offsetParam().isPresent()
+                    || pagination.nextPageLinkHeader();
+
+            OptionalLong fixedRowCount = OptionalLong.empty();
+            ListMultimap<String, TypeTuple> responseSchemas = ArrayListMultimap.create();
+            Optional<TypeTuple> plainValueSchema = Optional.empty();
+            Schema<?> responseSchema = getResponseSchema(httpPath, op);
+            if (responseSchema != null) {
+                Schema<?> resultsSchema = getResultsSchema(httpPath, specExtension.get(PAGINATION_RESULTS_PATH), responseSchema, resultsPointer);
+                Optional<Schema<?>> entrySchema = getEntrySchema(resultsSchema);
+                ListMultimap<String, Schema> resultsProperties = collectRawProperties(entrySchema, resultsSchema);
+                boolean hasEnvelope = !resultsPointer.equals(JsonPointer.empty());
+                if (hasEnvelope) {
+                    ListMultimap<String, Schema> envelopeProperties = MultimapBuilder.linkedHashKeys().arrayListValues().build();
+                    collectProperties(responseSchema, envelopeProperties);
+                    envelopeProperties.asMap().forEach((propName, propSchemas) -> {
+                        if (resultsPointer.matchesProperty(propName) || resultsProperties.containsKey(propName)) {
+                            return;
+                        }
+                        addTypedSchemas(responseSchemas, propName, ImmutableList.copyOf(propSchemas));
+                    });
+                }
+                resultsProperties.asMap().forEach((propName, propSchemas) -> addTypedSchemas(responseSchemas, propName, ImmutableList.copyOf(propSchemas)));
+                Optional<Schema<?>> plainSchema = entrySchema.isPresent() && resultsProperties.isEmpty() ? entrySchema : getPlainValuesSchema(resultsSchema);
+                plainValueSchema = plainSchema.flatMap(this::convertType);
+                if (!isPaginated) {
+                    fixedRowCount = getFixedRowCount(responseSchema, resultsSchema, hasEnvelope, entrySchema.isPresent());
+                }
+            }
+
+            ListMultimap<String, TypeTuple> parameterSchemas = ArrayListMultimap.create();
+            Schema<?> requestSchema = getRequestSchema(op);
+            if (requestSchema != null) {
+                getSchemaProperties(requestSchema).forEach((propName, propSchema) -> convertType(propSchema)
+                        .ifPresent(typeTuple -> parameterSchemas.put(propName, typeTuple)));
+            }
+            getParameters(pathItem.getParameters(), op).stream()
+                    .filter(parameter -> parameter.getSchema() != null)
+                    .forEach(parameter -> convertType(parameter.getSchema())
+                            .ifPresent(typeTuple -> parameterSchemas.put(parameter.getName(), typeTuple)));
+
+            result.put(httpPath, new OperationStatistics(fixedRowCount, responseSchemas, parameterSchemas, plainValueSchema));
+        });
+        return result.buildOrThrow();
+    }
+
+    private ListMultimap<String, Schema> collectRawProperties(Optional<Schema<?>> entrySchema, Schema<?> resultsSchema)
+    {
+        ListMultimap<String, Schema> properties = MultimapBuilder.linkedHashKeys().arrayListValues().build();
+        if (entrySchema.isPresent()) {
+            if (isObjectAlternative(entrySchema.get())) {
+                collectProperties(entrySchema.get(), properties);
+            }
+            return properties;
+        }
+        collectProperties(resultsSchema, properties);
+        return properties;
+    }
+
+    private void addTypedSchemas(ListMultimap<String, TypeTuple> target, String name, List<Schema> schemas)
+    {
+        if (schemas.size() == 1) {
+            convertType(schemas.getFirst()).ifPresent(typeTuple -> target.put(name, typeTuple));
+            return;
+        }
+        List<TypeTuple> converted = schemas.stream()
+                .map(this::convertType)
+                .flatMap(Optional::stream)
+                .toList();
+        long distinctTypes = converted.stream()
+                .map(TypeTuple::type)
+                .distinct()
+                .count();
+        if (distinctTypes == 1 && converted.size() == schemas.size()) {
+            // preserve every alternative schema so union statistics do not narrow to only the first alternative
+            converted.forEach(typeTuple -> target.put(name, typeTuple));
+            return;
+        }
+        convertType(mergeAlternatives(schemas)).ifPresent(typeTuple -> target.put(name, typeTuple));
+    }
+
+    private static OptionalLong getFixedRowCount(Schema<?> responseSchema, Schema<?> resultsSchema, boolean hasEnvelope, boolean isMap)
+    {
+        if (isMap || isNullable(resultsSchema, false)) {
+            return OptionalLong.empty();
+        }
+        if (hasEnvelope && (canBeArray(responseSchema) || isNullable(responseSchema, false))) {
+            return OptionalLong.empty();
+        }
+        if (canBeArray(resultsSchema)) {
+            if (!isArraySchema(resultsSchema) || JsonTrinoConverter.isUnion(resultsSchema)) {
+                return OptionalLong.empty();
+            }
+            if (resultsSchema.getItems() != null && getEntrySchema(resultsSchema.getItems()).isPresent()) {
+                return OptionalLong.empty();
+            }
+            Integer minItems = resultsSchema.getMinItems();
+            Integer maxItems = resultsSchema.getMaxItems();
+            if (minItems != null && minItems >= 0 && minItems.equals(maxItems)) {
+                return OptionalLong.of(minItems);
+            }
+            return OptionalLong.empty();
+        }
+        if (!isSingleObjectSchema(resultsSchema)) {
+            return OptionalLong.empty();
+        }
+        return OptionalLong.of(1);
+    }
+
+    private static boolean isSingleObjectSchema(Schema<?> schema)
+    {
+        if (JsonTrinoConverter.isUnion(schema)) {
+            List<Schema> alternatives = getNonNullAlternatives(schema);
+            return !alternatives.isEmpty() && alternatives.stream().allMatch(OpenApiSpec::isSingleObjectSchema);
+        }
+        if (isArraySchema(schema) || getEntrySchema(schema).isPresent()) {
+            return false;
+        }
+        return "object".equals(getTypeName(schema)) || (schema.getProperties() != null && !schema.getProperties().isEmpty());
+    }
+
+    private static boolean canBeArray(Schema<?> schema)
+    {
+        if (isArraySchema(schema)) {
+            return true;
+        }
+        if (JsonTrinoConverter.isUnion(schema)) {
+            return getNonNullAlternatives(schema).stream().anyMatch(OpenApiSpec::canBeArray);
+        }
+        return false;
+    }
+
+    private static boolean isArraySchema(Schema<?> schema)
+    {
+        // OpenAPI 3.1 can declare type: array (or type: [array, "null"]) without items
+        return isArray(schema)
+                || "array".equals(schema.getType())
+                || (schema.getTypes() != null && schema.getTypes().contains("array"));
+    }
+
+    private record OperationStatistics(
+            OptionalLong fixedRowCount,
+            ListMultimap<String, TypeTuple> responseSchemas,
+            ListMultimap<String, TypeTuple> parameterSchemas,
+            Optional<TypeTuple> plainValueSchema) {}
 
     @FormatMethod
     private static void checkSpec(boolean valid, String messageTemplate, Object... messageArgs)

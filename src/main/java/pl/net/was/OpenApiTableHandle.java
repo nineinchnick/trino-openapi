@@ -370,11 +370,12 @@ public class OpenApiTableHandle
             return Optional.empty();
         }
 
+        // statistics depend on the pushed-down predicates, which select the path and filter probed totals
         return Optional.of(new ConstraintApplicationResult<>(
                 cloneWithConstraint(currentConstraint),
                 summary,
                 constraint.getExpression(),
-                true));
+                false));
     }
 
     private static boolean isParameter(OpenApiColumn column)

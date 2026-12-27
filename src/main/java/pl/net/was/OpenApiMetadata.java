@@ -41,6 +41,7 @@ import io.trino.spi.connector.SortItem;
 import io.trino.spi.connector.TableNotFoundException;
 import io.trino.spi.connector.TopNApplicationResult;
 import io.trino.spi.statistics.ComputedStatistics;
+import io.trino.spi.statistics.TableStatistics;
 import io.trino.spi.type.DecimalType;
 import io.trino.spi.type.TimestampType;
 import io.trino.spi.type.Type;
@@ -74,12 +75,14 @@ public class OpenApiMetadata
         implements ConnectorMetadata
 {
     private final OpenApiSpec spec;
+    private final OpenApiTableStatistics tableStatistics;
     private final int domainExpansionLimit;
 
     @Inject
-    public OpenApiMetadata(OpenApiSpec spec, OpenApiConfig config)
+    public OpenApiMetadata(OpenApiSpec spec, OpenApiClient client, OpenApiConfig config)
     {
         this.spec = spec;
+        this.tableStatistics = new OpenApiTableStatistics(spec, client, config.getProbeLimit());
         this.domainExpansionLimit = config.getDomainExpansionLimit();
     }
 
@@ -183,6 +186,12 @@ public class OpenApiMetadata
                         table,
                         tables.get(table).stream().map(OpenApiColumn::getMetadata).toList()))
                 .iterator();
+    }
+
+    @Override
+    public TableStatistics getTableStatistics(ConnectorSession session, ConnectorTableHandle tableHandle)
+    {
+        return tableStatistics.getTableStatistics(session, (OpenApiTableHandle) tableHandle);
     }
 
     @Override

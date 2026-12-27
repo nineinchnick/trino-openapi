@@ -121,46 +121,47 @@ Trino version it's built for.
 
 # Configuration
 
-| Property                                       | Container environment variable          | Default              | Description                                                                                                     |
-| ---------------------------------------------- | --------------------------------------- | -------------------- | --------------------------------------------------------------------------------------------------------------- |
-| `spec-location`                                | `OPENAPI_SPEC_LOCATION`                 |                      | URL or file path of the OpenAPI specification, in JSON or YAML; see [Specification](#specification)             |
-| `spec-location.authentication`                 | `OPENAPI_SPEC_AUTHENTICATION`           | `none`               | Credentials sent when fetching `spec-location`: `none`, or `catalog` to send the ones of `authentication.type`  |
-| `base-uri`                                     | `OPENAPI_BASE_URI`                      |                      | Base URL of the API, used instead of the servers declared in the specification; see [Servers](#servers)         |
-| `trimmed-path-prefixes`                        | `OPENAPI_TRIMMED_PATH_PREFIXES`         |                      | Path prefixes left out of table names, separated by commas, like `/api/v1,/api/v2`; see [Tables](#tables)       |
-| `schema-from-tags`                             | `OPENAPI_SCHEMA_FROM_TAGS`              | `false`              | Put tables into schemas named after the tags of their operations; see [Schemas](#schemas)                       |
-| `authentication.type`                          | `OPENAPI_AUTH_TYPE`                     | `none`               | Authentication used when the specification doesn't declare security: `none`, `http`, or `api_key`               |
-| `authentication.scheme`                        | `OPENAPI_AUTH_SCHEME`                   | `basic`              | Scheme for the `http` type: `basic` or `bearer`                                                                 |
-| `authentication.username`                      | `OPENAPI_USERNAME`                      |                      | Username for `http` basic authentication and the OAuth `password` flow                                          |
-| `authentication.password`                      | `OPENAPI_PASSWORD`                      |                      | Password for `http` basic authentication and the OAuth `password` flow                                          |
-| `authentication.bearer-token`                  | `OPENAPI_BEARER_TOKEN`                  |                      | Token for `http` bearer authentication                                                                          |
-| `authentication.api-key-name`                  | `OPENAPI_API_KEY_NAME`                  |                      | Name of the API key, when the specification doesn't declare it                                                  |
-| `authentication.api-key-value`                 | `OPENAPI_API_KEY_VALUE`                 |                      | Value of the API key                                                                                            |
-| `authentication.api-keys`                      | `OPENAPI_API_KEYS`                      |                      | Several API keys as `name=value` pairs separated by commas; can't be combined with the two properties above     |
-| `authentication.username-credential-name`      | `OPENAPI_USERNAME_CREDENTIAL_NAME`      |                      | Extra credential with the username of the query user; see [Per-user credentials](#per-user-credentials)         |
-| `authentication.password-credential-name`      | `OPENAPI_PASSWORD_CREDENTIAL_NAME`      |                      | Extra credential with the password of the query user, required with the property above                          |
-| `authentication.bearer-token-credential-name`  | `OPENAPI_BEARER_TOKEN_CREDENTIAL_NAME`  |                      | Extra credential with the bearer token of the query user                                                        |
-| `authentication.api-key-value-credential-name` | `OPENAPI_API_KEY_VALUE_CREDENTIAL_NAME` |                      | Extra credential with the API key of the query user; can't be combined with `authentication.api-keys`           |
-| `authentication.client-id`                     | `OPENAPI_CLIENT_ID`                     |                      | OAuth client ID                                                                                                 |
-| `authentication.client-secret`                 | `OPENAPI_CLIENT_SECRET`                 |                      | OAuth client secret                                                                                             |
-| `authentication.client-auth-method`            | `OPENAPI_CLIENT_AUTH_METHOD`            | `client_secret_post` | How OAuth client credentials are sent to the token endpoint: `client_secret_basic` or `client_secret_post`      |
-| `authentication.token-url`                     | `OPENAPI_TOKEN_URL`                     |                      | OAuth token endpoint, used instead of the `tokenUrl` of the specification                                       |
-| `authentication.allow-insecure-http`           | `OPENAPI_ALLOW_INSECURE_HTTP`           | `false`              | Allow sending credentials over HTTP, without TLS                                                                |
-| `max-requests-per-second`                      | `OPENAPI_MAX_REQUESTS_PER_SECOND`       | unlimited            | Maximum number of HTTP requests per second from a single Trino node, greater than `0`; unlimited if not set     |
-| `max-scan-requests-per-second`                 | `OPENAPI_SCAN_REQUESTS_PER_SECOND`      | unlimited            | Maximum HTTP requests per second reading a table in a query, from all nodes; see [Request rate](#request-rate)  |
-| `max-splits-per-second`                        | `OPENAPI_MAX_SPLITS_PER_SECOND`         | unlimited            | Maximum number of splits per second generated for a query, greater than `0`; unlimited if not set               |
-| `max-retries`                                  | `OPENAPI_MAX_RETRIES`                   | `3`                  | Maximum number of times a request that failed with a transient error is retried; `0` disables retries           |
-| `retry-initial-delay`                          | `OPENAPI_RETRY_INITIAL_DELAY`           | `1s`                 | Delay before the first retry, doubled for every next retry                                                      |
-| `retry-max-delay`                              | `OPENAPI_RETRY_MAX_DELAY`               | `1m`                 | Maximum delay between retries; fails if the server asks to wait longer with `Retry-After`                       |
-| `max-response-size`                            | `OPENAPI_MAX_RESPONSE_SIZE`             | `16MB`               | Maximum size of a response body, after it's decompressed; see [HTTP client](#http-client)                       |
-| `domain-expansion-limit`                       | `OPENAPI_DOMAIN_EXPANSION_LIMIT`        | `256`                | Maximum number of values a range predicate is expanded to; see [Queries](#queries)                              |
-| `max-filter-combinations`                      | `OPENAPI_MAX_FILTER_COMBINATIONS`       | `1000`               | Maximum number of combinations of values of filters on several columns; see [Queries](#queries)                 |
-| `dynamic-filtering.wait-timeout`               | `OPENAPI_DYNAMIC_FILTER_TIMEOUT`        | `20s`                | Maximum time to wait for dynamic filters from joins; see [Queries](#queries)                                    |
-| `http-cache.directory`                         | `OPENAPI_HTTP_CACHE_DIRECTORY`          |                      | Directory to cache HTTP responses in; responses are not cached when it's not set. See [HTTP cache](#http-cache) |
-| `http-cache.max-size`                          | `OPENAPI_HTTP_CACHE_MAX_SIZE`           | `1GB`                | Maximum size of the cache of a catalog on a node; the least recently used responses are removed above it        |
-| `http-cache.max-entry-size`                    | `OPENAPI_HTTP_CACHE_MAX_ENTRY_SIZE`     | `10MB`               | Maximum size of a single cached response; larger responses are not cached                                       |
-| `split-strategy`                               | `OPENAPI_SPLIT_STRATEGY`                | `off`                | How to read pages in separate splits: `probe`, `stride`, or `off`; see [Pagination](#pagination)                |
-| `stride-splits`                                | `OPENAPI_STRIDE_SPLITS`                 | worker nodes         | Number of splits reading pages with the `stride` split strategy; see [Pagination](#pagination)                  |
-| `probe-limit`                                  | `OPENAPI_PROBE_LIMIT`                   | `none`               | Page size of the first page requested by the `probe` split strategy, or `none` to use the regular page size     |
+| Property                                       | Container environment variable                | Default              | Description                                                                                                             |
+| ---------------------------------------------- | --------------------------------------------- | -------------------- | ----------------------------------------------------------------------------------------------------------------------- |
+| `spec-location`                                | `OPENAPI_SPEC_LOCATION`                       |                      | URL or file path of the OpenAPI specification, in JSON or YAML; see [Specification](#specification)                     |
+| `spec-location.authentication`                 | `OPENAPI_SPEC_AUTHENTICATION`                 | `none`               | Credentials sent when fetching `spec-location`: `none`, or `catalog` to send the ones of `authentication.type`          |
+| `base-uri`                                     | `OPENAPI_BASE_URI`                            |                      | Base URL of the API, used instead of the servers declared in the specification; see [Servers](#servers)                 |
+| `trimmed-path-prefixes`                        | `OPENAPI_TRIMMED_PATH_PREFIXES`               |                      | Path prefixes left out of table names, separated by commas, like `/api/v1,/api/v2`; see [Tables](#tables)               |
+| `schema-from-tags`                             | `OPENAPI_SCHEMA_FROM_TAGS`                    | `false`              | Put tables into schemas named after the tags of their operations; see [Schemas](#schemas)                               |
+| `authentication.type`                          | `OPENAPI_AUTH_TYPE`                           | `none`               | Authentication used when the specification doesn't declare security: `none`, `http`, or `api_key`                       |
+| `authentication.scheme`                        | `OPENAPI_AUTH_SCHEME`                         | `basic`              | Scheme for the `http` type: `basic` or `bearer`                                                                         |
+| `authentication.username`                      | `OPENAPI_USERNAME`                            |                      | Username for `http` basic authentication and the OAuth `password` flow                                                  |
+| `authentication.password`                      | `OPENAPI_PASSWORD`                            |                      | Password for `http` basic authentication and the OAuth `password` flow                                                  |
+| `authentication.bearer-token`                  | `OPENAPI_BEARER_TOKEN`                        |                      | Token for `http` bearer authentication                                                                                  |
+| `authentication.api-key-name`                  | `OPENAPI_API_KEY_NAME`                        |                      | Name of the API key, when the specification doesn't declare it                                                          |
+| `authentication.api-key-value`                 | `OPENAPI_API_KEY_VALUE`                       |                      | Value of the API key                                                                                                    |
+| `authentication.api-keys`                      | `OPENAPI_API_KEYS`                            |                      | Several API keys as `name=value` pairs separated by commas; can't be combined with the two properties above             |
+| `authentication.username-credential-name`      | `OPENAPI_USERNAME_CREDENTIAL_NAME`            |                      | Extra credential with the username of the query user; see [Per-user credentials](#per-user-credentials)                 |
+| `authentication.password-credential-name`      | `OPENAPI_PASSWORD_CREDENTIAL_NAME`            |                      | Extra credential with the password of the query user, required with the property above                                  |
+| `authentication.bearer-token-credential-name`  | `OPENAPI_BEARER_TOKEN_CREDENTIAL_NAME`        |                      | Extra credential with the bearer token of the query user                                                                |
+| `authentication.api-key-value-credential-name` | `OPENAPI_API_KEY_VALUE_CREDENTIAL_NAME`       |                      | Extra credential with the API key of the query user; can't be combined with `authentication.api-keys`                   |
+| `authentication.client-id`                     | `OPENAPI_CLIENT_ID`                           |                      | OAuth client ID                                                                                                         |
+| `authentication.client-secret`                 | `OPENAPI_CLIENT_SECRET`                       |                      | OAuth client secret                                                                                                     |
+| `authentication.client-auth-method`            | `OPENAPI_CLIENT_AUTH_METHOD`                  | `client_secret_post` | How OAuth client credentials are sent to the token endpoint: `client_secret_basic` or `client_secret_post`              |
+| `authentication.token-url`                     | `OPENAPI_TOKEN_URL`                           |                      | OAuth token endpoint, used instead of the `tokenUrl` of the specification                                               |
+| `authentication.allow-insecure-http`           | `OPENAPI_ALLOW_INSECURE_HTTP`                 | `false`              | Allow sending credentials over HTTP, without TLS                                                                        |
+| `max-requests-per-second`                      | `OPENAPI_MAX_REQUESTS_PER_SECOND`             | unlimited            | Maximum number of HTTP requests per second from a single Trino node, greater than `0`; unlimited if not set             |
+| `max-scan-requests-per-second`                 | `OPENAPI_SCAN_REQUESTS_PER_SECOND`            | unlimited            | Maximum HTTP requests per second reading a table in a query, from all nodes; see [Request rate](#request-rate)          |
+| `max-splits-per-second`                        | `OPENAPI_MAX_SPLITS_PER_SECOND`               | unlimited            | Maximum number of splits per second generated for a query, greater than `0`; unlimited if not set                       |
+| `max-retries`                                  | `OPENAPI_MAX_RETRIES`                         | `3`                  | Maximum number of times a request that failed with a transient error is retried; `0` disables retries                   |
+| `retry-initial-delay`                          | `OPENAPI_RETRY_INITIAL_DELAY`                 | `1s`                 | Delay before the first retry, doubled for every next retry                                                              |
+| `retry-max-delay`                              | `OPENAPI_RETRY_MAX_DELAY`                     | `1m`                 | Maximum delay between retries; fails if the server asks to wait longer with `Retry-After`                               |
+| `max-response-size`                            | `OPENAPI_MAX_RESPONSE_SIZE`                   | `16MB`               | Maximum size of a response body, after it's decompressed; see [HTTP client](#http-client)                               |
+| `domain-expansion-limit`                       | `OPENAPI_DOMAIN_EXPANSION_LIMIT`              | `256`                | Maximum number of values a range predicate is expanded to; see [Queries](#queries)                                      |
+| `max-filter-combinations`                      | `OPENAPI_MAX_FILTER_COMBINATIONS`             | `1000`               | Maximum number of combinations of values of filters on several columns; see [Queries](#queries)                         |
+| `dynamic-filtering.wait-timeout`               | `OPENAPI_DYNAMIC_FILTER_TIMEOUT`              | `20s`                | Maximum time to wait for dynamic filters from joins; see [Queries](#queries)                                            |
+| `http-cache.directory`                         | `OPENAPI_HTTP_CACHE_DIRECTORY`                |                      | Directory to cache HTTP responses in; responses are not cached when it's not set. See [HTTP cache](#http-cache)         |
+| `http-cache.max-size`                          | `OPENAPI_HTTP_CACHE_MAX_SIZE`                 | `1GB`                | Maximum size of the cache of a catalog on a node; the least recently used responses are removed above it                |
+| `http-cache.max-entry-size`                    | `OPENAPI_HTTP_CACHE_MAX_ENTRY_SIZE`           | `10MB`               | Maximum size of a single cached response; larger responses are not cached                                               |
+| `split-strategy`                               | `OPENAPI_SPLIT_STRATEGY`                      | `off`                | How to read pages in separate splits: `probe`, `stride`, or `off`; see [Pagination](#pagination)                        |
+| `stride-splits`                                | `OPENAPI_STRIDE_SPLITS`                       | worker nodes         | Number of splits reading pages with the `stride` split strategy; see [Pagination](#pagination)                          |
+| `probe-limit`                                  | `OPENAPI_PROBE_LIMIT`                         | `none`               | Page size for first-page probes (`probe` split strategy and table statistics), or `none` for the regular page size      |
+| `table-statistics.probe-enabled`               | `OPENAPI_TABLE_STATISTICS_PROBE_ENABLED`      | `true`               | Probe endpoints declaring `totalResultsPath` or `totalPagesPath` for row counts; see [Table statistics](#table-statistics) |
 
 ## Specification
 
@@ -629,6 +630,48 @@ property overrides it for a single query. The connector doesn't wait for
 dynamic filters on other columns, because the join applies them to the returned
 rows anyway. If a request requires a column with a dynamic filter, and the
 filter is not ready in time, the query fails.
+
+## Table statistics
+
+The connector provides table and column statistics for `SHOW STATS`, `EXPLAIN`,
+and Trino's cost-based optimizer (such as join ordering and broadcast join
+selection):
+
+* **Row counts** are derived without HTTP requests for unpaginated operations
+  whose non-nullable response schema is a single object (`1` row per filter
+  combination) or a fixed-length array (`minItems` equal to `maxItems`).
+* For paginated, read-only operations declaring `totalResultsPath` or
+  `totalPagesPath`, the connector probes the first page during planning to
+  estimate the row count, even when `split-strategy` is `off`, when all
+  required parameters are present, there is a single combination of pushed-down
+  filter values, and pagination position parameters (`page`, `offset`, or
+  `cursor`) are not filtered (filtering on `limitParam` still allows probing).
+  With `totalPagesPath`, the row count is estimated from the observed first-page
+  size multiplied by the number of pages. When `totalResultsPath` and
+  `limitParam` are set (and `maxPages`/`maxResults` do not require observing an
+  undeclared regular page size), the probe uses `probe-limit` (or `probeLimit` /
+  `probe_limit`) if configured.
+* Planning probes count against `max-requests-per-second`, make a single attempt
+  without retries, deduplicate repeated lookups within a query, reuse the
+  [HTTP cache](#http-cache) when enabled, and fall back to an unknown row count
+  on errors instead of failing the query or `EXPLAIN`. When `split-strategy` is
+  `probe`, split generation can send an additional probe if the response is not
+  served from the HTTP cache.
+* **Column statistics** are derived from the OpenAPI schemas and pushed-down
+  filters without HTTP requests: `nulls_fraction` (`0` for non-nullable required
+  response fields, map keys, and enforced non-null filters or defaults),
+  `distinct_values_count` (from `const`, `enum`, `boolean`, and discrete pushed
+  down filters), `low_value`/`high_value` ranges (from `minimum`, `maximum`,
+  exclusive bounds, `const`/`enum` values, and enforced pushed-down filters),
+  and `data_size` for constant `VARCHAR` columns when the row count is known.
+
+To disable live HTTP probing during planning while keeping spec- and
+filter-derived statistics, set `table-statistics.probe-enabled=false` in the
+catalog properties, or override it for a session:
+
+```sql
+SET SESSION openapi.table_statistics_probe_enabled = false;
+```
 
 ## Changing data
 

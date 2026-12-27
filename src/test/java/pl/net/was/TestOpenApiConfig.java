@@ -91,7 +91,8 @@ class TestOpenApiConfig
                 .setDynamicFilteringWaitTimeout(new Duration(20, SECONDS))
                 .setSplitStrategy(SplitStrategy.OFF)
                 .setStrideSplits(null)
-                .setProbeLimit(ProbeLimit.NONE));
+                .setProbeLimit(ProbeLimit.NONE)
+                .setTableStatisticsProbeEnabled(true));
     }
 
     @Test
@@ -135,6 +136,7 @@ class TestOpenApiConfig
                 .put("split-strategy", "STRIDE")
                 .put("stride-splits", "8")
                 .put("probe-limit", "4")
+                .put("table-statistics.probe-enabled", "false")
                 .buildOrThrow();
 
         OpenApiConfig expected = new OpenApiConfig()
@@ -174,7 +176,8 @@ class TestOpenApiConfig
                 .setDynamicFilteringWaitTimeout(new Duration(5, SECONDS))
                 .setSplitStrategy(SplitStrategy.STRIDE)
                 .setStrideSplits(8)
-                .setProbeLimit(new ProbeLimit(OptionalInt.of(4)));
+                .setProbeLimit(new ProbeLimit(OptionalInt.of(4)))
+                .setTableStatisticsProbeEnabled(false);
 
         // can't be combined with api-key-name and api-key-value, so it's tested separately
         assertFullMapping(properties, expected, Set.of("authentication.api-keys"));

@@ -102,6 +102,7 @@ public class OpenApiConfig
     private SplitStrategy splitStrategy = SplitStrategy.OFF;
     private Optional<Integer> strideSplits = Optional.empty();
     private ProbeLimit probeLimit = ProbeLimit.NONE;
+    private boolean tableStatisticsProbeEnabled = true;
 
     @NotNull
     public String getSpecLocation()
@@ -711,10 +712,23 @@ public class OpenApiConfig
     }
 
     @Config("probe-limit")
-    @ConfigDescription("Page size used when requesting the first page to learn the total number of results with the probe split strategy, or none to use the regular page size")
+    @ConfigDescription("Page size used when probing the first page to learn total results for the probe split strategy and table statistics, or none to use the regular page size")
     public OpenApiConfig setProbeLimit(ProbeLimit probeLimit)
     {
         this.probeLimit = probeLimit;
+        return this;
+    }
+
+    public boolean isTableStatisticsProbeEnabled()
+    {
+        return tableStatisticsProbeEnabled;
+    }
+
+    @Config("table-statistics.probe-enabled")
+    @ConfigDescription("Probe endpoints declaring totalResultsPath or totalPagesPath to estimate table row counts during query planning")
+    public OpenApiConfig setTableStatisticsProbeEnabled(boolean tableStatisticsProbeEnabled)
+    {
+        this.tableStatisticsProbeEnabled = tableStatisticsProbeEnabled;
         return this;
     }
 }
