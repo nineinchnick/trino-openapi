@@ -40,6 +40,7 @@ import com.google.common.hash.HashCode;
 import com.google.common.hash.Hasher;
 import com.google.common.hash.Hashing;
 import com.google.common.io.CountingInputStream;
+import com.google.common.math.LongMath;
 import com.google.common.primitives.Longs;
 import com.google.common.util.concurrent.RateLimiter;
 import com.google.inject.Inject;
@@ -430,6 +431,148 @@ public class OpenApiClient
                 .collect(toImmutableList());
     }
 
+    public boolean canProbeRowCount(OpenApiTableHandle table, HttpPath httpPath)
+    {
+        if (!openApiSpec.isReadOnlyOperation(httpPath)) {
+            return false;
+        }
+        Pagination pagination = openApiSpec.getPaginations(table.getSchemaTableName()).getOrDefault(httpPath, Pagination.none());
+        if (pagination.totalResultsPath().isEmpty() && pagination.totalPagesPath().isEmpty()) {
+            return false;
+        }
+        Optional<OpenApiColumn> pageColumn = getPageColumn(table, httpPath);
+        Optional<OpenApiColumn> offsetColumn = getParameterColumn(table, httpPath, pagination.offsetParam());
+        Optional<OpenApiColumn> cursorColumn = getParameterColumn(table, httpPath, pagination.cursorParam());
+        boolean hasCursorOrLink = cursorColumn.isPresent() || pagination.nextPageLinkHeader();
+        // unpaginated operations only ever fetch one response, so a server-wide total can exceed what SELECT returns
+        if (pageColumn.isEmpty() && offsetColumn.isEmpty() && !hasCursorOrLink) {
+            return false;
+        }
+        if (pageColumn.isPresent() && getFilter(pageColumn.get(), table.getConstraint()) != null) {
+            return false;
+        }
+        if (offsetColumn.isPresent() && getFilter(offsetColumn.get(), table.getConstraint()) != null) {
+            return false;
+        }
+        if (cursorColumn.isPresent() && getFilter(cursorColumn.get(), table.getConstraint()) != null) {
+            return false;
+        }
+        return true;
+    }
+
+    public OptionalLong probeRowCount(ConnectorSession session, OpenApiTableHandle table, ProbeLimit defaultProbeLimit, boolean revalidateCachedResponses)
+    {
+        Map.Entry<HttpPath, Map<OpenApiColumn, Object>> pathWithParams = selectPath(table, table.getSelectPaths(), column -> getFilter(column, table.getConstraint()));
+        HttpPath httpPath = pathWithParams.getKey();
+        if (!canProbeRowCount(table, httpPath)) {
+            return OptionalLong.empty();
+        }
+        Pagination pagination = openApiSpec.getPaginations(table.getSchemaTableName()).getOrDefault(httpPath, Pagination.none());
+        Optional<OpenApiColumn> pageColumn = getPageColumn(table, httpPath);
+        Optional<OpenApiColumn> offsetColumn = getParameterColumn(table, httpPath, pagination.offsetParam());
+        Optional<OpenApiColumn> limitColumn = getLimitColumn(table, httpPath);
+        OptionalLong pageSize = getPageSize(table, httpPath);
+        ProbeLimit probeLimit = OpenApiSessionProperties.getProbeLimit(session)
+                .or(pagination::probeLimit)
+                .orElse(defaultProbeLimit);
+        OpenApiTableHandle requestTable = table;
+        if (pageColumn.isPresent()) {
+            requestTable = withPage(requestTable, pageColumn.get(), 1);
+        }
+        else if (offsetColumn.isPresent()) {
+            requestTable = withPage(requestTable, offsetColumn.get(), 0);
+        }
+        // totalPages, maxPages, and maxResults depend on the regular page size, so probeLimit cannot replace it when unknown
+        boolean needsRegularPageSize = (pagination.maxPages().isPresent() || pagination.maxResults().isPresent()) && pageSize.isEmpty();
+        boolean usedProbeLimit = !needsRegularPageSize
+                && probeLimit.limit().isPresent()
+                && limitColumn.isPresent()
+                && pagination.totalResultsPath().isPresent();
+        if (usedProbeLimit) {
+            requestTable = withLimit(requestTable, limitColumn.get(), probeLimit.limit().orElseThrow());
+        }
+
+        UserCredentials credentials = extraCredentialProvider.getUserCredentials(session.getIdentity());
+        ResultsPage firstPage = getPage(credentials, requestTable, httpPath, pathWithParams.getValue(), true, revalidateCachedResponses, false);
+        return getProbedRowCount(firstPage, pagination, pageSize, usedProbeLimit);
+    }
+
+    private static OptionalLong getProbedRowCount(
+            ResultsPage firstPage,
+            Pagination pagination,
+            OptionalLong pageSize,
+            boolean usedProbeLimit)
+    {
+        boolean isCursor = pagination.cursorParam().isPresent() || pagination.nextPageLinkHeader();
+        if (firstPage.totalResults().isPresent()) {
+            long total = firstPage.totalResults().orElseThrow();
+            if (total < 0) {
+                return OptionalLong.empty();
+            }
+            long effectivePageSize = usedProbeLimit ? pageSize.orElse(0) : Iterables.size(firstPage.rows());
+            if (effectivePageSize <= 0 && pageSize.isPresent()) {
+                effectivePageSize = pageSize.orElseThrow();
+            }
+            if (effectivePageSize > 0) {
+                if (pagination.maxResults().isPresent()) {
+                    // pagination stops requesting more pages after reaching maxResults, but emits all rows of the final page
+                    long maxResultPages = ceilDiv(pagination.maxResults().orElseThrow(), effectivePageSize);
+                    total = min(total, LongMath.saturatedMultiply(maxResultPages, effectivePageSize));
+                }
+                if (pagination.maxPages().isPresent()) {
+                    total = min(total, LongMath.saturatedMultiply(pagination.maxPages().orElseThrow(), effectivePageSize));
+                }
+            }
+            return OptionalLong.of(total);
+        }
+        if (usedProbeLimit) {
+            return OptionalLong.empty();
+        }
+        long firstPageRows = Iterables.size(firstPage.rows());
+        if (firstPage.totalPages().isPresent()) {
+            long totalPages = firstPage.totalPages().orElseThrow();
+            if (totalPages < 0) {
+                return OptionalLong.empty();
+            }
+            if (totalPages == 0) {
+                return OptionalLong.of(0);
+            }
+            if (pagination.maxPages().isPresent()) {
+                totalPages = min(totalPages, pagination.maxPages().orElseThrow());
+            }
+            if (totalPages == 1) {
+                return OptionalLong.of(firstPageRows);
+            }
+            long effectivePageSize = firstPageRows > 0 ? firstPageRows : pageSize.orElse(0);
+            if (effectivePageSize <= 0) {
+                return OptionalLong.empty();
+            }
+            if (pagination.maxResults().isPresent()) {
+                totalPages = min(totalPages, ceilDiv(pagination.maxResults().orElseThrow(), effectivePageSize));
+            }
+            return OptionalLong.of(LongMath.saturatedMultiply(totalPages, effectivePageSize));
+        }
+        boolean reachedCap = (pagination.maxPages().isPresent() && pagination.maxPages().orElseThrow() == 1)
+                || (pagination.maxResults().isPresent() && firstPageRows >= pagination.maxResults().orElseThrow());
+        boolean isSinglePage;
+        if (isCursor) {
+            // cursor and link pagination continue through empty or short pages while a next cursor is present
+            isSinglePage = firstPage.nextCursor().isEmpty()
+                    || (firstPage.hasMore().isPresent() && !firstPage.hasMore().get())
+                    || reachedCap;
+        }
+        else {
+            isSinglePage = firstPageRows == 0
+                    || (firstPage.hasMore().isPresent() && !firstPage.hasMore().get())
+                    || (!firstPage.hasLastPageSignal() && pageSize.isPresent() && firstPageRows < pageSize.orElseThrow())
+                    || reachedCap;
+        }
+        if (isSinglePage) {
+            return OptionalLong.of(firstPageRows);
+        }
+        return OptionalLong.empty();
+    }
+
     private static OptionalLong getPageCount(ResultsPage firstPage, OptionalLong pageSize)
     {
         long firstPageSize = Iterables.size(firstPage.rows());
@@ -457,11 +600,16 @@ public class OpenApiClient
 
     private Optional<OpenApiColumn> getUnfilteredPageColumn(OpenApiTableHandle table, HttpPath httpPath)
     {
+        return getPageColumn(table, httpPath)
+                .filter(column -> getFilter(column, table.getConstraint()) == null);
+    }
+
+    private Optional<OpenApiColumn> getPageColumn(OpenApiTableHandle table, HttpPath httpPath)
+    {
         return openApiSpec.getTables().get(table.getSchemaTableName().getTableName()).stream()
                 .filter(OpenApiColumn::isPageNumber)
                 .filter(column -> column.getRequiresPredicate().containsKey(httpPath) || column.getOptionalPredicate().containsKey(httpPath))
-                .findFirst()
-                .filter(column -> getFilter(column, table.getConstraint()) == null);
+                .findFirst();
     }
 
     private static OpenApiTableHandle withPage(OpenApiTableHandle table, OpenApiColumn pageColumn, long page)
@@ -473,13 +621,18 @@ public class OpenApiClient
 
     private Optional<OpenApiColumn> getUnfilteredColumn(OpenApiTableHandle table, HttpPath httpPath, Optional<String> parameterName)
     {
+        return getParameterColumn(table, httpPath, parameterName)
+                .filter(column -> getFilter(column, table.getConstraint()) == null);
+    }
+
+    private Optional<OpenApiColumn> getParameterColumn(OpenApiTableHandle table, HttpPath httpPath, Optional<String> parameterName)
+    {
         if (parameterName.isEmpty()) {
             return Optional.empty();
         }
         return openApiSpec.getTables().get(table.getSchemaTableName().getTableName()).stream()
                 .filter(column -> parameterName.get().equals(column.getSourceName()) && isPredicate(column, httpPath, null))
-                .findFirst()
-                .filter(column -> getFilter(column, table.getConstraint()) == null);
+                .findFirst();
     }
 
     private static OpenApiTableHandle withCursor(OpenApiTableHandle table, OpenApiColumn cursorColumn, String cursor)
@@ -511,11 +664,16 @@ public class OpenApiClient
 
     private ResultsPage getPage(UserCredentials credentials, OpenApiTableHandle pageTable, HttpPath httpPath, Map<OpenApiColumn, Object> pathParameters, boolean isFirstPage, boolean revalidateCachedResponses)
     {
+        return getPage(credentials, pageTable, httpPath, pathParameters, isFirstPage, revalidateCachedResponses, true);
+    }
+
+    private ResultsPage getPage(UserCredentials credentials, OpenApiTableHandle pageTable, HttpPath httpPath, Map<OpenApiColumn, Object> pathParameters, boolean isFirstPage, boolean revalidateCachedResponses, boolean retry)
+    {
         // pages after the first are read only after the first one was found, so a missing one is an error, not the end of the results
         boolean notFoundIsEmpty = isFirstPage && isNotFoundEmpty(httpPath, pathParameters);
         // the body must be serialized for every page, since it can contain the page number,
         // and the response handler copies the page number to every row
-        return makeRequest(credentials, pageTable, httpPath, pathParameters, getParameterValues(pageTable, httpPath), revalidateCachedResponses, getBodyGenerator(pageTable, httpPath), getResponseHandler(pageTable, httpPath, notFoundIsEmpty));
+        return makeRequest(credentials, pageTable, httpPath, pathParameters, getParameterValues(pageTable, httpPath), revalidateCachedResponses, retry, getBodyGenerator(pageTable, httpPath), getResponseHandler(pageTable, httpPath, notFoundIsEmpty));
     }
 
     private ResultsPage getNextPage(
@@ -873,6 +1031,20 @@ public class OpenApiClient
             BodyGenerator bodyGenerator,
             ResponseHandler<T, RuntimeException> responseHandler)
     {
+        return makeRequest(credentials, table, httpPath, pathParameters, valueProvider, revalidateCachedResponses, true, bodyGenerator, responseHandler);
+    }
+
+    private <T> T makeRequest(
+            UserCredentials credentials,
+            OpenApiTableHandle table,
+            HttpPath httpPath,
+            Map<OpenApiColumn, Object> pathParameters,
+            Function<OpenApiColumn, Object> valueProvider,
+            boolean revalidateCachedResponses,
+            boolean retry,
+            BodyGenerator bodyGenerator,
+            ResponseHandler<T, RuntimeException> responseHandler)
+    {
         String uriPath = httpPath.path();
         for (Map.Entry<OpenApiColumn, Object> entry : pathParameters.entrySet()) {
             OpenApiColumn column = entry.getKey();
@@ -892,7 +1064,7 @@ public class OpenApiClient
             throw new TrinoException(GENERIC_INTERNAL_ERROR, format("Failed to construct the API URL: %s", e));
         }
         logRequest(table, httpPath, uri, queryParameters);
-        return sendRequest(credentials, table, httpPath, uri, valueProvider, revalidateCachedResponses, bodyGenerator, responseHandler);
+        return sendRequest(credentials, table, httpPath, uri, valueProvider, revalidateCachedResponses, retry, bodyGenerator, responseHandler);
     }
 
     private void logRequest(OpenApiTableHandle table, HttpPath httpPath, URI uri, Map<OpenApiColumn, Object> queryParameters)
@@ -932,6 +1104,20 @@ public class OpenApiClient
             BodyGenerator bodyGenerator,
             ResponseHandler<T, RuntimeException> responseHandler)
     {
+        return sendRequest(credentials, table, httpPath, uri, valueProvider, revalidateCachedResponses, true, bodyGenerator, responseHandler);
+    }
+
+    private <T> T sendRequest(
+            UserCredentials credentials,
+            OpenApiTableHandle table,
+            HttpPath httpPath,
+            URI uri,
+            Function<OpenApiColumn, Object> valueProvider,
+            boolean revalidateCachedResponses,
+            boolean retry,
+            BodyGenerator bodyGenerator,
+            ResponseHandler<T, RuntimeException> responseHandler)
+    {
         Request.Builder builder = new Request.Builder()
                 .setMethod(httpPath.method().name())
                 .setBodyGenerator(bodyGenerator)
@@ -961,6 +1147,18 @@ public class OpenApiClient
         }
 
         Request request = builder.build();
+        if (!retry) {
+            // planning probes make a single attempt so transient errors or rate limits do not stall query planning
+            if (rateLimiter != null) {
+                rateLimiter.acquire();
+            }
+            try {
+                return getHttpClient(credentials).execute(request, responseHandler);
+            }
+            catch (HttpRequestFailure failure) {
+                throw toTrinoException(table, httpPath, request, failure, 1, Optional.empty());
+            }
+        }
         return retryPolicy.execute(
                 request,
                 isRead(table, httpPath),

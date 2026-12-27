@@ -20,6 +20,7 @@ import io.trino.spi.connector.PointerType;
 import io.trino.spi.connector.SchemaTableName;
 import org.junit.jupiter.api.Test;
 
+import java.net.URI;
 import java.net.URL;
 import java.util.List;
 import java.util.Map;
@@ -34,13 +35,14 @@ import static java.util.Objects.requireNonNull;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static pl.net.was.OpenApiSpec.SCHEMA_NAME;
+import static pl.net.was.TestingOpenApiSpec.createMetadata;
 import static pl.net.was.TestingOpenApiSpec.createSpec;
 
 class TestOpenApiMetadata
 {
     private static final SchemaTableName ITEMS = schemaTableName(SCHEMA_NAME, "items");
 
-    private final OpenApiMetadata metadata = createMetadata();
+    private final OpenApiMetadata metadata = createTestMetadata();
 
     @Test
     void rejectVersionedTables()
@@ -69,10 +71,13 @@ class TestOpenApiMetadata
                 .hasMessage("This connector does not support query retries");
     }
 
-    private static OpenApiMetadata createMetadata()
+    private static OpenApiMetadata createTestMetadata()
     {
         URL specResource = requireNonNull(TestOpenApiMetadata.class.getClassLoader().getResource("paged.yml"));
-        OpenApiConfig config = new OpenApiConfig().setSpecLocation(specResource.getFile());
-        return new OpenApiMetadata(createSpec(config), config);
+        OpenApiConfig config = new OpenApiConfig()
+                .setSpecLocation(specResource.getFile())
+                .setBaseUri(URI.create("https://api.example.com"));
+        OpenApiSpec spec = createSpec(config);
+        return createMetadata(config, spec);
     }
 }

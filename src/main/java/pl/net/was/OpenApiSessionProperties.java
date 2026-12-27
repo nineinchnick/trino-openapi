@@ -39,6 +39,7 @@ public final class OpenApiSessionProperties
     private static final String STRIDE_SPLITS = "stride_splits";
     private static final String PROBE_LIMIT = "probe_limit";
     private static final String DYNAMIC_FILTERING_WAIT_TIMEOUT = "dynamic_filtering_wait_timeout";
+    private static final String TABLE_STATISTICS_PROBE_ENABLED = "table_statistics_probe_enabled";
 
     private final List<PropertyMetadata<?>> sessionProperties;
 
@@ -69,7 +70,7 @@ public final class OpenApiSessionProperties
                         false),
                 new PropertyMetadata<>(
                         PROBE_LIMIT,
-                        "Page size of the first page requested by the probe split strategy, or none to use the regular page size, overriding the spec and the probe-limit catalog property",
+                        "Page size of the first page requested when probing total results for the probe split strategy and table statistics, or none to use the regular page size, overriding the spec and the probe-limit catalog property",
                         VARCHAR,
                         ProbeLimit.class,
                         null,
@@ -80,6 +81,11 @@ public final class OpenApiSessionProperties
                         DYNAMIC_FILTERING_WAIT_TIMEOUT,
                         "Maximum time to wait for dynamic filters from joins, before reading a table whose requests can send their values",
                         config.getDynamicFilteringWaitTimeout(),
+                        false),
+                booleanProperty(
+                        TABLE_STATISTICS_PROBE_ENABLED,
+                        "Probe endpoints declaring totalResultsPath or totalPagesPath to estimate table row counts during query planning",
+                        config.isTableStatisticsProbeEnabled(),
                         false));
     }
 
@@ -111,5 +117,10 @@ public final class OpenApiSessionProperties
     public static Duration getDynamicFilteringWaitTimeout(ConnectorSession session)
     {
         return session.getProperty(DYNAMIC_FILTERING_WAIT_TIMEOUT, Duration.class);
+    }
+
+    public static boolean isTableStatisticsProbeEnabled(ConnectorSession session)
+    {
+        return session.getProperty(TABLE_STATISTICS_PROBE_ENABLED, Boolean.class);
     }
 }
