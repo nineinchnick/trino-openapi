@@ -1357,8 +1357,29 @@ class TestOpenApiSpec
         HttpPath auditPath = new HttpPath(PathItem.HttpMethod.GET, "/api/v2/audit/events");
         Assertions.assertThat(spec.getPaginations(schemaTableName(SCHEMA_NAME, "api_v2_audit_events")).get(auditPath))
                 .isNotNull()
-                .extracting(Pagination::limitParam, Pagination::cursorParam, Pagination::nextCursorPath)
-                .containsExactly(Optional.of("page[limit]"), Optional.of("page[cursor]"), Optional.of(new ResponsePath.Body(JsonPointer.compile("/meta/page/after"))));
+                .extracting(Pagination::limitParam, Pagination::cursorParam, Pagination::nextCursorPath, Pagination::sorting)
+                .containsExactly(
+                        Optional.of("page[limit]"),
+                        Optional.of("page[cursor]"),
+                        Optional.of(new ResponsePath.Body(JsonPointer.compile("/meta/page/after"))),
+                        Optional.of(Sorting.builder()
+                                .setSortParam("sort")
+                                .setSortValues(Map.of(
+                                        "attributes.timestamp", Sorting.SortField.builder()
+                                                .setAscendingValue("timestamp")
+                                                .setDescendingValue("-timestamp")
+                                                .build()))
+                                .setNullsOrder(Sorting.NullsOrder.LAST)
+                                .build()));
+        Assertions.assertThat(spec.getPaginations(schemaTableName(SCHEMA_NAME, "api_v2_cases")).get(new HttpPath(PathItem.HttpMethod.GET, "/api/v2/cases")).sorting())
+                .contains(Sorting.builder()
+                        .setSortParam("sort[field]")
+                        .setSortValues(Map.of("attributes.created_at", Sorting.SortField.ofValue("created_at")))
+                        .setDirectionParam("sort[asc]")
+                        .setAscendingValue("true")
+                        .setDescendingValue("false")
+                        .setNullsOrder(Sorting.NullsOrder.LAST)
+                        .build());
         Assertions.assertThat(spec.getPaginations(schemaTableName(SCHEMA_NAME, "api_v2_catalog_entity")).get(new HttpPath(PathItem.HttpMethod.GET, "/api/v2/catalog/entity")))
                 .extracting(Pagination::limitParam, Pagination::offsetParam)
                 .containsExactly(Optional.of("page[limit]"), Optional.of("page[offset]"));
@@ -3096,21 +3117,122 @@ class TestOpenApiSpec
                         Pagination.builder()
                                 .setSorting(Optional.of(Sorting.builder()
                                         .setSortParam("sort")
-                                        .setSortValues(Map.of("updated_at", "updated", "name", "title"))
-                                        .setBinaryOrderFields(Set.of("name"))
+                                        .setSortValues(Map.of(
+                                                "updated_at", Sorting.SortField.ofValue("updated"),
+                                                "name", Sorting.SortField.builder()
+                                                        .setValue("title")
+                                                        .setBinaryOrder(true)
+                                                        .build()))
                                         .setDirectionParam("direction")
                                         .setAscendingValue("asc")
                                         .setDescendingValue("desc")
                                         .build()))
                                 .build()));
         Assertions.assertThatThrownBy(() -> parseSpec(specContents.replace("directionParam: direction", "")))
-                .hasMessage("directionParam is required with sortParam");
+                .hasMessage("directionParam is required with ascendingValue and descendingValue");
         Assertions.assertThatThrownBy(() -> parseSpec(specContents.replace("descendingValue: desc", "")))
-                .hasMessage("descendingValue is required with sortParam");
+                .hasMessage("descendingValue is required with directionParam");
         Assertions.assertThatThrownBy(() -> parseSpec(specContents.replace("value: title", "")))
                 .hasMessage("Invalid value of sortValues for name: value is required");
         Assertions.assertThatThrownBy(() -> parseSpec(specContents.replace("binaryOrder: true", "binaryOrder: yes please")))
                 .hasMessage("binaryOrder must be true or false, got yes please");
+    }
+
+    @Test
+    public void testSingleParamAndMultiColumnSortingExtension()
+    {
+        String specContents =
+                """
+                openapi: 3.0.0
+                info:
+                  title: test
+                  version: 1.0
+                paths:
+                  /items:
+                    get:
+                      parameters:
+                      - in: query
+                        name: page
+                        schema:
+                          type: integer
+                      - in: query
+                        name: sort
+                        schema:
+                          type: string
+                      x-trino:
+                        pageParam: page
+                        sortParam: sort
+                        sortSeparator: ","
+                        nullsOrder: last
+                        sortValues:
+                          attributes.timestamp:
+                            ascendingValue: timestamp
+                            descendingValue: -timestamp
+                          name:
+                            ascendingValue: name
+                            descendingValue: -name
+                            binaryOrder: true
+                            nullsOrder: first
+                          priority:
+                            descendingValue: -priority
+                      responses:
+                        "200":
+                          description: Items
+                          content:
+                            application/json:
+                              schema:
+                                type: array
+                                items:
+                                  type: object
+                                  properties:
+                                    attributes:
+                                      type: object
+                                      properties:
+                                        timestamp:
+                                          type: string
+                                          format: date-time
+                                    name:
+                                      type: string
+                                    priority:
+                                      type: integer
+                """;
+        OpenApiSpec spec = parseSpec(specContents);
+
+        Assertions.assertThat(spec.getPaginations(schemaTableName(SCHEMA_NAME, "items")))
+                .containsExactly(Map.entry(
+                        new HttpPath(PathItem.HttpMethod.GET, "/items"),
+                        Pagination.builder()
+                                .setSorting(Optional.of(Sorting.builder()
+                                        .setSortParam("sort")
+                                        .setSortSeparator(",")
+                                        .setNullsOrder(Sorting.NullsOrder.LAST)
+                                        .setSortValues(Map.of(
+                                                "attributes.timestamp", Sorting.SortField.builder()
+                                                        .setAscendingValue("timestamp")
+                                                        .setDescendingValue("-timestamp")
+                                                        .build(),
+                                                "name", Sorting.SortField.builder()
+                                                        .setAscendingValue("name")
+                                                        .setDescendingValue("-name")
+                                                        .setBinaryOrder(true)
+                                                        .setNullsOrder(Sorting.NullsOrder.FIRST)
+                                                        .build(),
+                                                "priority", Sorting.SortField.builder()
+                                                        .setDescendingValue("-priority")
+                                                        .build()))
+                                        .build()))
+                                .build()));
+
+        Assertions.assertThatThrownBy(() -> parseSpec(specContents.replace("nullsOrder: last", "nullsOrder: middle")))
+                .hasMessage("Invalid value of nullsOrder: 'middle', must be one of: first, last, smallest, largest");
+        Assertions.assertThatThrownBy(() -> parseSpec(specContents.replace("sortSeparator: \",\"", "sortSeparator: \"\"")))
+                .hasMessage("sortSeparator must not be empty");
+        Assertions.assertThatThrownBy(() -> parseSpec(specContents.replace("descendingValue: -priority", "value: priority")))
+                .hasMessage("Invalid value of sortValues for priority: value requires directionParam");
+        Assertions.assertThatThrownBy(() -> parseSpec(specContents.replace("descendingValue: -priority", "binaryOrder: true")))
+                .hasMessage("Invalid value of sortValues for priority: ascendingValue or descendingValue is required");
+        Assertions.assertThatThrownBy(() -> parseSpec(specContents.replace("descendingValue: -priority", "value: priority\n            descendingValue: -priority")))
+                .hasMessage("Invalid value of sortValues for priority: value can't be used with ascendingValue or descendingValue");
     }
 
     @Test

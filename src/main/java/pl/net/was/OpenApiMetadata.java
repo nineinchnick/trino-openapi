@@ -20,6 +20,7 @@ import com.google.inject.Inject;
 import io.airlift.slice.Slice;
 import io.trino.spi.StandardErrorCode;
 import io.trino.spi.TrinoException;
+import io.trino.spi.connector.Assignment;
 import io.trino.spi.connector.ColumnHandle;
 import io.trino.spi.connector.ColumnMetadata;
 import io.trino.spi.connector.ConnectorInsertTableHandle;
@@ -33,31 +34,44 @@ import io.trino.spi.connector.ConnectorTableVersion;
 import io.trino.spi.connector.Constraint;
 import io.trino.spi.connector.ConstraintApplicationResult;
 import io.trino.spi.connector.LimitApplicationResult;
+import io.trino.spi.connector.ProjectionApplicationResult;
 import io.trino.spi.connector.RelationColumnsMetadata;
 import io.trino.spi.connector.RetryMode;
 import io.trino.spi.connector.RowChangeParadigm;
 import io.trino.spi.connector.SchemaTableName;
 import io.trino.spi.connector.SortItem;
+import io.trino.spi.connector.SortOrder;
 import io.trino.spi.connector.TableNotFoundException;
 import io.trino.spi.connector.TopNApplicationResult;
+import io.trino.spi.expression.ConnectorExpression;
+import io.trino.spi.expression.FieldDereference;
+import io.trino.spi.expression.Variable;
 import io.trino.spi.statistics.ComputedStatistics;
 import io.trino.spi.statistics.TableStatistics;
+import io.trino.spi.type.ArrayType;
 import io.trino.spi.type.DecimalType;
+import io.trino.spi.type.RowType;
 import io.trino.spi.type.TimestampType;
 import io.trino.spi.type.Type;
+import io.trino.spi.type.VarcharType;
 
+import java.util.ArrayList;
 import java.util.Collection;
+import java.util.Collections;
+import java.util.HashSet;
 import java.util.Iterator;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.function.UnaryOperator;
-import java.util.stream.Stream;
 
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.collect.ImmutableMap.toImmutableMap;
 import static com.google.common.collect.ImmutableSet.toImmutableSet;
+import static io.trino.plugin.base.projection.ApplyProjectionUtil.extractSupportedProjectedColumns;
+import static io.trino.plugin.base.projection.ApplyProjectionUtil.replaceWithNewVariables;
 import static io.trino.spi.StandardErrorCode.NOT_SUPPORTED;
 import static io.trino.spi.connector.RowChangeParadigm.CHANGE_ONLY_UPDATED_COLUMNS;
 import static io.trino.spi.type.BigintType.BIGINT;
@@ -169,7 +183,7 @@ public class OpenApiMetadata
             ColumnHandle columnHandle)
     {
         OpenApiColumnHandle handle = (OpenApiColumnHandle) columnHandle;
-        return new ColumnMetadata(handle.getName(), handle.getType());
+        return new ColumnMetadata(handle.getFieldPath(), handle.getType());
     }
 
     @Override
@@ -209,6 +223,69 @@ public class OpenApiMetadata
     }
 
     @Override
+    public Optional<ProjectionApplicationResult<ConnectorTableHandle>> applyProjection(
+            ConnectorSession session,
+            ConnectorTableHandle table,
+            List<ConnectorExpression> projections,
+            Map<String, ColumnHandle> assignments)
+    {
+        OpenApiTableHandle openApiTable = (OpenApiTableHandle) table;
+        boolean hasSortableNestedField = spec.getPaginations(openApiTable.getSchemaTableName()).values().stream()
+                .flatMap(pagination -> pagination.sorting().stream())
+                .flatMap(sorting -> sorting.sortValues().keySet().stream())
+                .anyMatch(field -> field.contains("."));
+        if (!hasSortableNestedField) {
+            return Optional.empty();
+        }
+
+        Map<String, OpenApiColumn> columns = getColumns(table);
+        Map<ConnectorExpression, Variable> newVariables = new LinkedHashMap<>();
+        Map<String, Assignment> newAssignments = new LinkedHashMap<>();
+        Set<String> usedVariableNames = new HashSet<>(assignments.keySet());
+        boolean pushedDereference = false;
+
+        for (ConnectorExpression projection : projections) {
+            for (ConnectorExpression extracted : extractSupportedProjectedColumns(projection)) {
+                if (extracted instanceof Variable variable) {
+                    newVariables.put(variable, variable);
+                    newAssignments.putIfAbsent(variable.getName(), new Assignment(variable.getName(), assignments.get(variable.getName()), variable.getType()));
+                    continue;
+                }
+                Optional<ResolvedDereference> resolved = resolveDereference(extracted, assignments, columns);
+                if (resolved.isPresent()) {
+                    Variable existing = newVariables.get(extracted);
+                    if (existing == null) {
+                        OpenApiColumnHandle dereferencedHandle = resolved.get().handle();
+                        String variableName = uniqueVariableName(dereferencedHandle.getFieldPath(), usedVariableNames);
+                        Variable newVariable = new Variable(variableName, dereferencedHandle.getType());
+                        newVariables.put(extracted, newVariable);
+                        newAssignments.put(variableName, new Assignment(variableName, dereferencedHandle, dereferencedHandle.getType()));
+                    }
+                    pushedDereference = true;
+                    continue;
+                }
+                Variable root = getRootVariable(extracted);
+                if (root != null && assignments.containsKey(root.getName())) {
+                    newVariables.putIfAbsent(root, root);
+                    newAssignments.putIfAbsent(root.getName(), new Assignment(root.getName(), assignments.get(root.getName()), root.getType()));
+                }
+            }
+        }
+        if (!pushedDereference) {
+            return Optional.empty();
+        }
+
+        List<ConnectorExpression> newProjections = projections.stream()
+                .map(projection -> replaceWithNewVariables(projection, newVariables))
+                .toList();
+        return Optional.of(new ProjectionApplicationResult<>(
+                openApiTable,
+                newProjections,
+                ImmutableList.copyOf(newAssignments.values()),
+                false));
+    }
+
+    @Override
     public Optional<LimitApplicationResult<ConnectorTableHandle>> applyLimit(
             ConnectorSession session,
             ConnectorTableHandle table,
@@ -234,42 +311,56 @@ public class OpenApiMetadata
     {
         // like with applyLimit, Trino pushes a TopN only into a scan without a remaining filter
         OpenApiTableHandle openApiTable = (OpenApiTableHandle) table;
-        if (openApiTable.getLimit().isPresent() || sortItems.size() != 1) {
+        if (openApiTable.getLimit().isPresent() || sortItems.isEmpty()) {
             return Optional.empty();
         }
-        SortItem sortItem = sortItems.getFirst();
         Map<String, OpenApiColumn> columns = getColumns(table);
-        OpenApiColumn column = columns.get(((OpenApiColumnHandle) assignments.get(sortItem.getName())).getName());
-        // the server might place nulls differently than NULLS FIRST or NULLS LAST in the query
-        if (!column.isResponseRequired(openApiTable.getSelectPaths())) {
-            return Optional.empty();
+        List<ResolvedSortItem> resolvedSortItems = new ArrayList<>(sortItems.size());
+        for (SortItem sortItem : sortItems) {
+            ColumnHandle rawHandle = assignments.get(sortItem.getName());
+            if (!(rawHandle instanceof OpenApiColumnHandle handle)) {
+                return Optional.empty();
+            }
+            OpenApiColumn baseColumn = columns.get(handle.getName());
+            if (baseColumn == null) {
+                return Optional.empty();
+            }
+            String sourceFieldPath = handle.isDereferenced()
+                    ? baseColumn.getSourceName() + "." + String.join(".", handle.getDereferenceNames())
+                    : baseColumn.getSourceName();
+            resolvedSortItems.add(new ResolvedSortItem(handle, baseColumn, sourceFieldPath, sortItem.getSortOrder()));
         }
-        List<Sorting> sortings = spec.getPaginations(openApiTable.getSchemaTableName()).values().stream()
-                .flatMap(pagination -> pagination.sorting().stream())
+
+        Map<HttpPath, Pagination> paginations = spec.getPaginations(openApiTable.getSchemaTableName());
+        List<Map.Entry<HttpPath, Sorting>> matchingSortings = openApiTable.getSelectPaths().stream()
+                .flatMap(httpPath -> paginations.getOrDefault(httpPath, Pagination.none()).sorting().stream()
+                        .filter(sorting -> canSort(openApiTable.getSchemaTableName(), httpPath, sorting, resolvedSortItems, columns.values()))
+                        .map(sorting -> Map.entry(httpPath, sorting)))
                 .toList();
-        if (sortings.stream().noneMatch(sorting -> sorting.sortValues().containsKey(column.getSourceName()))) {
-            return Optional.empty();
-        }
-        // servers often sort text ignoring case or using a locale collation, while Trino compares code points
-        boolean binaryOrdered = sortings.stream()
-                .filter(sorting -> sorting.sortValues().containsKey(column.getSourceName()))
-                .allMatch(sorting -> sorting.binaryOrderFields().contains(column.getSourceName()));
-        if (!isOrderedLikeTrino(column.getType()) && !binaryOrdered) {
+        if (matchingSortings.isEmpty()) {
             return Optional.empty();
         }
         // rows contain values of request parameters, so sending the sort parameters would change values of their columns
-        Set<String> sortParams = sortings.stream()
-                .flatMap(sorting -> Stream.of(sorting.sortParam(), sorting.directionParam()))
+        Set<String> sortParams = matchingSortings.stream()
+                .flatMap(entry -> entry.getValue().parameterNames())
                 .collect(toImmutableSet());
         boolean readsSortParams = assignments.values().stream()
-                .map(assignment -> columns.get(((OpenApiColumnHandle) assignment).getName()))
-                .anyMatch(assignedColumn -> isRequestParameter(assignedColumn) && sortParams.contains(assignedColumn.getSourceName()));
+                .map(OpenApiColumnHandle.class::cast)
+                .filter(handle -> !handle.isDereferenced())
+                .map(handle -> columns.get(handle.getName()))
+                .filter(assignedColumn -> assignedColumn != null && isRequestParameter(assignedColumn))
+                .anyMatch(assignedColumn -> sortParams.contains(assignedColumn.getSourceName())
+                        || assignedColumn.getParameterNames().values().stream().anyMatch(sortParams::contains));
         if (readsSortParams) {
             return Optional.empty();
         }
+
+        List<SortItem> pushedSortItems = resolvedSortItems.stream()
+                .map(item -> new SortItem(item.handle().getFieldPath(), item.sortOrder()))
+                .collect(toImmutableList());
         // every split reads up to the limit, and the last page can have more rows than needed, so Trino must still apply it
         return Optional.of(new TopNApplicationResult<>(
-                openApiTable.cloneWithTopN(new SortItem(column.getName(), sortItem.getSortOrder()), topNCount),
+                openApiTable.cloneWithTopN(pushedSortItems, topNCount),
                 false,
                 false));
     }
@@ -367,12 +458,7 @@ public class OpenApiMetadata
         return Optional.empty();
     }
 
-    private static boolean isRequestParameter(OpenApiColumn column)
-    {
-        return !column.getRequiresPredicate().isEmpty() || !column.getOptionalPredicate().isEmpty();
-    }
-
-    private static boolean isOrderedLikeTrino(Type type)
+    static boolean isOrderedLikeTrino(Type type)
     {
         return type.equals(BOOLEAN)
                 || type.equals(INTEGER)
@@ -383,4 +469,188 @@ public class OpenApiMetadata
                 || type.equals(DATE)
                 || type instanceof TimestampType;
     }
+
+    static boolean isStringArrayType(Type type)
+    {
+        return type instanceof ArrayType arrayType && arrayType.getElementType() instanceof VarcharType;
+    }
+
+    static boolean isSupportedSortParamType(Type type)
+    {
+        return type instanceof VarcharType
+                || type.equals(BOOLEAN)
+                || type.equals(INTEGER)
+                || type.equals(BIGINT);
+    }
+
+    private boolean canSort(
+            SchemaTableName tableName,
+            HttpPath httpPath,
+            Sorting sorting,
+            List<ResolvedSortItem> sortItems,
+            Collection<OpenApiColumn> columns)
+    {
+        Optional<OpenApiColumn> sortParamColumn = findParameterColumn(columns, httpPath, sorting.sortParam());
+        if (sortParamColumn.isEmpty()) {
+            return false;
+        }
+        boolean isArraySortParam = isStringArrayType(sortParamColumn.get().getType());
+        if (isArraySortParam && sorting.directionParam().isPresent()) {
+            return false;
+        }
+        if (!isArraySortParam && !isSupportedSortParamType(sortParamColumn.get().getType())) {
+            return false;
+        }
+        if (sortItems.size() > 1 && !sorting.supportsMultipleColumns(isArraySortParam)) {
+            return false;
+        }
+        if (sortItems.size() > 1 && !isArraySortParam && !(sortParamColumn.get().getType() instanceof VarcharType)) {
+            return false;
+        }
+        if (sorting.directionParam().isPresent()) {
+            Optional<OpenApiColumn> directionParamColumn = findParameterColumn(columns, httpPath, sorting.directionParam().get());
+            if (directionParamColumn.isEmpty() || !isSupportedSortParamType(directionParamColumn.get().getType())) {
+                return false;
+            }
+            String directionValue = sorting.directionValue(sortItems.getFirst().sortOrder().isAscending());
+            if (!canFormatSortParamValue(directionParamColumn.get().getType(), directionValue)) {
+                return false;
+            }
+        }
+        for (ResolvedSortItem sortItem : sortItems) {
+            boolean ascending = sortItem.sortOrder().isAscending();
+            boolean nullsFirst = sortItem.sortOrder().isNullsFirst();
+            Optional<String> sortValue = sorting.sortValue(sortItem.sourceFieldPath(), ascending);
+            if (sortValue.isEmpty()) {
+                return false;
+            }
+            if (!isArraySortParam && sortItems.size() == 1 && !canFormatSortParamValue(sortParamColumn.get().getType(), sortValue.get())) {
+                return false;
+            }
+            // servers often sort text ignoring case or using a locale collation, while Trino compares code points
+            if (!isOrderedLikeTrino(sortItem.handle().getType()) && !sorting.isBinaryOrdered(sortItem.sourceFieldPath())) {
+                return false;
+            }
+            // the server might place nulls differently than NULLS FIRST or NULLS LAST in the query
+            boolean nonNull = spec.isResponseFieldRequired(tableName, httpPath, sortItem.baseColumn(), sortItem.handle().getDereferenceNames());
+            if (!nonNull && !sorting.supportsNullsOrder(sortItem.sourceFieldPath(), ascending, nullsFirst)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static boolean canFormatSortParamValue(Type type, String rawValue)
+    {
+        if (type instanceof VarcharType) {
+            return true;
+        }
+        if (type.equals(BOOLEAN)) {
+            return "true".equalsIgnoreCase(rawValue) || "false".equalsIgnoreCase(rawValue);
+        }
+        if (type.equals(INTEGER)) {
+            try {
+                Integer.parseInt(rawValue);
+                return true;
+            }
+            catch (NumberFormatException _) {
+                return false;
+            }
+        }
+        if (type.equals(BIGINT)) {
+            try {
+                Long.parseLong(rawValue);
+                return true;
+            }
+            catch (NumberFormatException _) {
+                return false;
+            }
+        }
+        return false;
+    }
+
+    private static Optional<OpenApiColumn> findParameterColumn(Collection<OpenApiColumn> columns, HttpPath httpPath, String parameterName)
+    {
+        return columns.stream()
+                .filter(column -> isParameterForPath(column, httpPath) && parameterName.equals(column.getParameterName(httpPath)))
+                .findFirst();
+    }
+
+    private static boolean isParameterForPath(OpenApiColumn column, HttpPath httpPath)
+    {
+        return column.getRequiresPredicate().containsKey(httpPath) || column.getOptionalPredicate().containsKey(httpPath);
+    }
+
+    private static boolean isRequestParameter(OpenApiColumn column)
+    {
+        return !column.getRequiresPredicate().isEmpty() || !column.getOptionalPredicate().isEmpty();
+    }
+
+    private static Optional<ResolvedDereference> resolveDereference(
+            ConnectorExpression expression,
+            Map<String, ColumnHandle> assignments,
+            Map<String, OpenApiColumn> columns)
+    {
+        List<Integer> fieldIndices = new ArrayList<>();
+        ConnectorExpression current = expression;
+        while (current instanceof FieldDereference dereference) {
+            fieldIndices.add(dereference.getField());
+            current = dereference.getTarget();
+        }
+        if (fieldIndices.isEmpty() || !(current instanceof Variable variable)) {
+            return Optional.empty();
+        }
+        if (!(assignments.get(variable.getName()) instanceof OpenApiColumnHandle baseHandle)) {
+            return Optional.empty();
+        }
+        OpenApiColumn baseColumn = columns.get(baseHandle.getName());
+        if (baseColumn == null) {
+            return Optional.empty();
+        }
+        Collections.reverse(fieldIndices);
+        Type currentType = baseHandle.getType();
+        List<String> dereferenceNames = new ArrayList<>(baseHandle.getDereferenceNames());
+        for (int fieldIndex : fieldIndices) {
+            if (!(currentType instanceof RowType rowType) || fieldIndex < 0 || fieldIndex >= rowType.getFields().size()) {
+                return Optional.empty();
+            }
+            RowType.Field field = rowType.getFields().get(fieldIndex);
+            if (field.getName().isEmpty()) {
+                return Optional.empty();
+            }
+            dereferenceNames.add(field.getName().get());
+            currentType = field.getType();
+        }
+        OpenApiColumnHandle dereferencedHandle = new OpenApiColumnHandle(baseHandle.getName(), currentType, dereferenceNames);
+        String sourceFieldPath = baseColumn.getSourceName() + "." + String.join(".", dereferenceNames);
+        return Optional.of(new ResolvedDereference(dereferencedHandle, sourceFieldPath));
+    }
+
+    private static Variable getRootVariable(ConnectorExpression expression)
+    {
+        ConnectorExpression current = expression;
+        while (current instanceof FieldDereference dereference) {
+            current = dereference.getTarget();
+        }
+        return current instanceof Variable variable ? variable : null;
+    }
+
+    private static String uniqueVariableName(String baseName, Set<String> usedVariableNames)
+    {
+        String candidate = baseName;
+        int suffix = 1;
+        while (!usedVariableNames.add(candidate)) {
+            candidate = baseName + "_" + suffix;
+            suffix++;
+        }
+        return candidate;
+    }
+
+    private record ResolvedDereference(OpenApiColumnHandle handle, String sourceFieldPath) {}
+
+    private record ResolvedSortItem(
+            OpenApiColumnHandle handle,
+            OpenApiColumn baseColumn,
+            String sourceFieldPath,
+            SortOrder sortOrder) {}
 }

@@ -62,6 +62,7 @@ import io.trino.cache.EvictableCacheBuilder;
 import io.trino.spi.Page;
 import io.trino.spi.TrinoException;
 import io.trino.spi.block.Block;
+import io.trino.spi.block.BlockBuilder;
 import io.trino.spi.block.SqlMap;
 import io.trino.spi.block.SqlRow;
 import io.trino.spi.catalog.CatalogName;
@@ -138,8 +139,12 @@ import static io.trino.spi.StandardErrorCode.GENERIC_INTERNAL_ERROR;
 import static io.trino.spi.StandardErrorCode.INVALID_ROW_FILTER;
 import static io.trino.spi.StandardErrorCode.JSON_INPUT_CONVERSION_ERROR;
 import static io.trino.spi.StandardErrorCode.NOT_SUPPORTED;
+import static io.trino.spi.type.BigintType.BIGINT;
+import static io.trino.spi.type.BooleanType.BOOLEAN;
+import static io.trino.spi.type.IntegerType.INTEGER;
 import static io.trino.spi.type.TypeUtils.writeNativeValue;
 import static io.trino.spi.type.VarcharType.VARCHAR;
+import static java.lang.Boolean.FALSE;
 import static java.lang.Boolean.TRUE;
 import static java.lang.Float.intBitsToFloat;
 import static java.lang.Math.ceilDiv;
@@ -250,10 +255,12 @@ public class OpenApiClient
                     .filter(rowFilter)
                     .toList();
         }
-        Optional<OpenApiTableHandle> sortedTable = table.getSortItem().flatMap(sortItem -> getSortedTable(table, httpPath, sortItem));
+        Optional<OpenApiTableHandle> sortedTable = table.getSortItems().isEmpty()
+                ? Optional.empty()
+                : getSortedTable(table, httpPath, table.getSortItems());
         OpenApiTableHandle pagedTable = sortedTable.orElse(table);
         // without the sort parameters, the first rows are not the top ones, so all pages must be read
-        OptionalLong queryLimit = table.getSortItem().isPresent() && sortedTable.isEmpty() ? OptionalLong.empty() : table.getLimit();
+        OptionalLong queryLimit = !table.getSortItems().isEmpty() && sortedTable.isEmpty() ? OptionalLong.empty() : table.getLimit();
         if (cursorColumn.isPresent() || followsLinks) {
             return cursorIterator(
                     next -> getNextPage(credentials, pagedTable, httpPath, pathWithParams.getValue(), cursorColumn, next, revalidateCachedResponses),
@@ -325,42 +332,203 @@ public class OpenApiClient
         return cursor.getObject(field);
     }
 
-    private Optional<OpenApiTableHandle> getSortedTable(OpenApiTableHandle table, HttpPath httpPath, SortItem sortItem)
+    private Optional<OpenApiTableHandle> getSortedTable(OpenApiTableHandle table, HttpPath httpPath, List<SortItem> sortItems)
     {
+        if (sortItems.isEmpty()) {
+            return Optional.empty();
+        }
         Optional<Sorting> sorting = openApiSpec.getPaginations(table.getSchemaTableName()).getOrDefault(httpPath, Pagination.none()).sorting();
         if (sorting.isEmpty()) {
             return Optional.empty();
         }
         List<OpenApiColumn> columns = openApiSpec.getTables().get(table.getSchemaTableName().getTableName());
-        String sortValue = columns.stream()
-                .filter(column -> column.getName().equals(sortItem.getName()))
-                .findFirst()
-                .map(column -> sorting.get().sortValues().get(column.getSourceName()))
-                .orElse(null);
-        if (sortValue == null) {
+        Optional<OpenApiColumn> sortParamColumn = findSortParameterColumn(columns, httpPath, sorting.get().sortParam());
+        if (sortParamColumn.isEmpty()) {
             return Optional.empty();
         }
-        Map<String, String> paramValues = Map.of(
-                sorting.get().sortParam(), sortValue,
-                sorting.get().directionParam(), sorting.get().directionValue(sortItem.getSortOrder().isAscending()));
-        Map<ColumnHandle, NullableValue> sortConstraint = new HashMap<>();
-        for (Map.Entry<String, String> paramValue : paramValues.entrySet()) {
-            Optional<OpenApiColumn> paramColumn = columns.stream()
-                    .filter(column -> paramValue.getKey().equals(column.getSourceName()) && isPredicate(column, httpPath, null))
-                    .findFirst();
-            if (paramColumn.isEmpty() || !(paramColumn.get().getType() instanceof VarcharType)) {
-                return Optional.empty();
-            }
-            Object filter = getFilter(paramColumn.get(), table.getConstraint());
-            // a filter on a sort parameter is sent as is, so the server sorts the rows as the filter says
-            if (filter != null && !filter.equals(paramValue.getValue())) {
-                return Optional.empty();
-            }
-            sortConstraint.put(paramColumn.get().getHandle(), NullableValue.of(paramColumn.get().getType(), utf8Slice(paramValue.getValue())));
+        boolean isArraySortParam = OpenApiMetadata.isStringArrayType(sortParamColumn.get().getType());
+        if (isArraySortParam && sorting.get().directionParam().isPresent()) {
+            return Optional.empty();
         }
+        if (sortItems.size() > 1 && !sorting.get().supportsMultipleColumns(isArraySortParam)) {
+            return Optional.empty();
+        }
+
+        List<String> sortValues = new ArrayList<>(sortItems.size());
+        for (SortItem sortItem : sortItems) {
+            Optional<ResolvedSortField> resolved = resolveSortField(columns, sortItem.getName());
+            if (resolved.isEmpty()) {
+                return Optional.empty();
+            }
+            ResolvedSortField field = resolved.get();
+            boolean ascending = sortItem.getSortOrder().isAscending();
+            boolean nullsFirst = sortItem.getSortOrder().isNullsFirst();
+            Optional<String> sortValue = sorting.get().sortValue(field.sourceFieldPath(), ascending);
+            if (sortValue.isEmpty()) {
+                return Optional.empty();
+            }
+            if (!OpenApiMetadata.isOrderedLikeTrino(field.type()) && !sorting.get().isBinaryOrdered(field.sourceFieldPath())) {
+                return Optional.empty();
+            }
+            boolean nonNull = openApiSpec.isResponseFieldRequired(table.getSchemaTableName(), httpPath, field.baseColumn(), field.dereferenceNames());
+            if (!nonNull && !sorting.get().supportsNullsOrder(field.sourceFieldPath(), ascending, nullsFirst)) {
+                return Optional.empty();
+            }
+            sortValues.add(sortValue.get());
+        }
+
+        Map<ColumnHandle, NullableValue> sortConstraint = new HashMap<>();
+        if (isArraySortParam) {
+            if (!putArraySortConstraint(sortParamColumn.get(), table.getConstraint(), sortValues, sortConstraint)) {
+                return Optional.empty();
+            }
+        }
+        else {
+            String combinedSortValue = sortValues.size() == 1
+                    ? sortValues.getFirst()
+                    : String.join(sorting.get().sortSeparator().orElseThrow(), sortValues);
+            if (!putScalarSortConstraint(sortParamColumn.get(), table.getConstraint(), combinedSortValue, sortConstraint)) {
+                return Optional.empty();
+            }
+        }
+
+        if (sorting.get().directionParam().isPresent()) {
+            Optional<OpenApiColumn> directionParamColumn = findSortParameterColumn(columns, httpPath, sorting.get().directionParam().get());
+            if (directionParamColumn.isEmpty()) {
+                return Optional.empty();
+            }
+            String directionValue = sorting.get().directionValue(sortItems.getFirst().getSortOrder().isAscending());
+            if (!putScalarSortConstraint(directionParamColumn.get(), table.getConstraint(), directionValue, sortConstraint)) {
+                return Optional.empty();
+            }
+        }
+
         TupleDomain<ColumnHandle> constraint = TupleDomain.fromFixedValues(sortConstraint);
         return Optional.of(table.cloneWithConstraint(table.getConstraint().isNone() ? constraint : table.getConstraint().intersect(constraint)));
     }
+
+    private static Optional<OpenApiColumn> findSortParameterColumn(List<OpenApiColumn> columns, HttpPath httpPath, String parameterName)
+    {
+        return columns.stream()
+                .filter(column -> parameterName.equals(column.getParameterName(httpPath)) && isPredicate(column, httpPath, null))
+                .findFirst();
+    }
+
+    private static Optional<ResolvedSortField> resolveSortField(List<OpenApiColumn> columns, String sortFieldName)
+    {
+        for (OpenApiColumn column : columns) {
+            if (column.getName().equals(sortFieldName)) {
+                return Optional.of(new ResolvedSortField(column, column.getSourceName(), column.getType(), List.of()));
+            }
+        }
+        int dotIndex = sortFieldName.indexOf('.');
+        if (dotIndex <= 0 || dotIndex == sortFieldName.length() - 1) {
+            return Optional.empty();
+        }
+        String baseName = sortFieldName.substring(0, dotIndex);
+        String nestedPath = sortFieldName.substring(dotIndex + 1);
+        OpenApiColumn baseColumn = columns.stream()
+                .filter(column -> column.getName().equals(baseName))
+                .findFirst()
+                .orElse(null);
+        if (baseColumn == null) {
+            return Optional.empty();
+        }
+        List<String> dereferenceNames = List.of(nestedPath.split("\\.", -1));
+        Type currentType = baseColumn.getType();
+        for (String segment : dereferenceNames) {
+            if (!(currentType instanceof RowType rowType)) {
+                return Optional.empty();
+            }
+            Optional<Type> fieldType = rowType.getFields().stream()
+                    .filter(field -> field.getName().filter(segment::equals).isPresent())
+                    .map(RowType.Field::getType)
+                    .findFirst();
+            if (fieldType.isEmpty()) {
+                return Optional.empty();
+            }
+            currentType = fieldType.get();
+        }
+        return Optional.of(new ResolvedSortField(baseColumn, baseColumn.getSourceName() + "." + nestedPath, currentType, dereferenceNames));
+    }
+
+    private static boolean putScalarSortConstraint(
+            OpenApiColumn paramColumn,
+            TupleDomain<ColumnHandle> currentConstraint,
+            String rawValue,
+            Map<ColumnHandle, NullableValue> sortConstraint)
+    {
+        Type type = paramColumn.getType();
+        NullableValue nullableValue;
+        Object expectedParameterValue;
+        if (type instanceof VarcharType) {
+            nullableValue = NullableValue.of(type, utf8Slice(rawValue));
+            expectedParameterValue = rawValue;
+        }
+        else if (type.equals(BOOLEAN)) {
+            Boolean booleanValue;
+            if ("true".equalsIgnoreCase(rawValue)) {
+                booleanValue = TRUE;
+            }
+            else if ("false".equalsIgnoreCase(rawValue)) {
+                booleanValue = FALSE;
+            }
+            else {
+                return false;
+            }
+            nullableValue = NullableValue.of(BOOLEAN, booleanValue);
+            expectedParameterValue = booleanValue;
+        }
+        else if (type.equals(INTEGER) || type.equals(BIGINT)) {
+            long longValue;
+            try {
+                longValue = type.equals(INTEGER) ? Integer.parseInt(rawValue) : Long.parseLong(rawValue);
+            }
+            catch (NumberFormatException _) {
+                return false;
+            }
+            nullableValue = NullableValue.of(type, longValue);
+            expectedParameterValue = longValue;
+        }
+        else {
+            return false;
+        }
+        Object filter = getFilter(paramColumn, currentConstraint);
+        // a filter on a sort parameter is sent as is, so the server sorts the rows as the filter says
+        if (filter != null && !filter.equals(expectedParameterValue)) {
+            return false;
+        }
+        sortConstraint.put(paramColumn.getHandle(), nullableValue);
+        return true;
+    }
+
+    private static boolean putArraySortConstraint(
+            OpenApiColumn paramColumn,
+            TupleDomain<ColumnHandle> currentConstraint,
+            List<String> values,
+            Map<ColumnHandle, NullableValue> sortConstraint)
+    {
+        BlockBuilder builder = VARCHAR.createBlockBuilder(null, values.size());
+        for (String value : values) {
+            VARCHAR.writeSlice(builder, utf8Slice(value));
+        }
+        Block block = builder.build();
+        Object filter = getFilter(paramColumn, currentConstraint);
+        if (filter != null) {
+            if (!(filter instanceof Block existingBlock) || existingBlock.getPositionCount() != values.size()) {
+                return false;
+            }
+            for (int i = 0; i < values.size(); i++) {
+                if (existingBlock.isNull(i) || !VARCHAR.getSlice(existingBlock, i).toStringUtf8().equals(values.get(i))) {
+                    return false;
+                }
+            }
+        }
+        sortConstraint.put(paramColumn.getHandle(), NullableValue.of(paramColumn.getType(), block));
+        return true;
+    }
+
+    private record ResolvedSortField(OpenApiColumn baseColumn, String sourceFieldPath, Type type, List<String> dereferenceNames) {}
 
     public boolean canReadPagesWithStride(OpenApiTableHandle table)
     {

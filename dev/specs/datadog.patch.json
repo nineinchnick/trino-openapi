@@ -7,7 +7,15 @@
           "cursorParam": "page[cursor]",
           "nextCursorPath": "$response.body#/meta/page/after",
           "limitParam": "page[limit]",
-          "resultsPath": "data"
+          "resultsPath": "data",
+          "sortParam": "sort",
+          "sortValues": {
+            "attributes.timestamp": {
+              "ascendingValue": "timestamp",
+              "descendingValue": "-timestamp"
+            }
+          },
+          "nullsOrder": "last"
         }
       }
     },
@@ -38,7 +46,15 @@
           "limitParam": "page[size]",
           "pageParam": "page[number]",
           "pageStart": 1,
-          "resultsPath": "data"
+          "resultsPath": "data",
+          "sortParam": "sort[field]",
+          "sortValues": {
+            "attributes.created_at": "created_at"
+          },
+          "directionParam": "sort[asc]",
+          "ascendingValue": "true",
+          "descendingValue": "false",
+          "nullsOrder": "last"
         }
       }
     },
@@ -185,7 +201,15 @@
           "cursorParam": "page[cursor]",
           "nextCursorPath": "$response.body#/meta/page/after",
           "limitParam": "page[limit]",
-          "resultsPath": "data"
+          "resultsPath": "data",
+          "sortParam": "sort",
+          "sortValues": {
+            "attributes.timestamp": {
+              "ascendingValue": "timestamp",
+              "descendingValue": "-timestamp"
+            }
+          },
+          "nullsOrder": "last"
         }
       }
     },
@@ -257,7 +281,15 @@
           "cursorParam": "page[cursor]",
           "nextCursorPath": "$response.body#/meta/page/after",
           "limitParam": "page[limit]",
-          "resultsPath": "data"
+          "resultsPath": "data",
+          "sortParam": "sort",
+          "sortValues": {
+            "attributes.timestamp": {
+              "ascendingValue": "timestamp",
+              "descendingValue": "-timestamp"
+            }
+          },
+          "nullsOrder": "last"
         }
       }
     },
@@ -376,7 +408,15 @@
           "cursorParam": "page[cursor]",
           "nextCursorPath": "$response.body#/meta/page/after",
           "limitParam": "page[limit]",
-          "resultsPath": "data"
+          "resultsPath": "data",
+          "sortParam": "sort",
+          "sortValues": {
+            "attributes.timestamp": {
+              "ascendingValue": "timestamp",
+              "descendingValue": "-timestamp"
+            }
+          },
+          "nullsOrder": "last"
         }
       }
     },
