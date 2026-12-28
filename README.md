@@ -1023,11 +1023,13 @@ paths:
 | `rangeFilters`       | Parameters that limit values of response fields, see below                                                                                          |
 | `sqlOperation`       | SQL statements using the operation instead of the default ones: `select`, `insert`, `update`, `delete`, or several in a list or separated by commas |
 | `tableName`          | Name of the table of the path, instead of the one made from the path; can also be set for the path item, see [Tables](#tables)                      |
-| `sortParam`          | Parameter that selects the field to sort results by                                                                                                 |
-| `sortValues`         | Map of response field names to the `sortParam` values that sort by them, see [Pagination](#pagination)                                              |
-| `directionParam`     | Parameter with the sort direction; required with `sortParam`                                                                                        |
-| `ascendingValue`     | Value of `directionParam` for the ascending order; required with `sortParam`                                                                        |
-| `descendingValue`    | Value of `directionParam` for the descending order; required with `sortParam`                                                                       |
+| `sortParam`          | Parameter that selects the field or fields to sort results by                                                                                       |
+| `sortValues`         | Map of response field names (dot-separated for nested object fields) to `sortParam` values, see [Pagination](#pagination)                           |
+| `directionParam`     | Parameter with the sort direction; omit it to declare `ascendingValue` and `descendingValue` per field in `sortValues`                              |
+| `ascendingValue`     | Value of `directionParam` for the ascending order; required with `directionParam`                                                                   |
+| `descendingValue`    | Value of `directionParam` for the descending order; required with `directionParam`                                                                  |
+| `sortSeparator`      | Separator joining multiple sort values in a string `sortParam`, enabling multi-column `ORDER BY` without `directionParam`                           |
+| `nullsOrder`         | Where the server places `NULL` values (`first`, `last`, `smallest`, or `largest`), allowing TopN pushdown on nullable columns                       |
 | `parameterDefaults`  | Values of parameters sent when the query doesn't filter on them, see [Parameter defaults](#parameter-defaults)                                      |
 
 The schema at `resultsPath` must be an array, with a row for every item, an
@@ -1070,17 +1072,22 @@ example when the server returns the last page for every page number past it and
 declares no page size or total, the query makes requests until it's cancelled.
 Set `maxPages` for such servers.
 
-A query with `ORDER BY` and `LIMIT` on a single column also stops pagination
-after reading enough rows, when the column is in `sortValues`, so the server
-returns the top rows first. The connector sends `sortParam` and `directionParam`
-only when:
+A query with `ORDER BY` and `LIMIT` also stops pagination after reading enough
+rows, when every sorted column (or nested `ROW` field) is in `sortValues`, so
+the server returns the top rows first. The connector sends `sortParam` (and
+`directionParam`, when declared) only when:
 
-* the column is a number, boolean, `DATE`, or `TIMESTAMP`, or `sortValues`
-  sets `binaryOrder` for it, because servers often sort text ignoring case or
-  using a locale collation, while Trino compares code points;
-* the field is required and not nullable in responses of all operations used
-  for `SELECT`, because the server might place nulls differently than
-  `NULLS FIRST` or `NULLS LAST` in the query;
+* every sorted column is a number, boolean, `DATE`, or `TIMESTAMP`, or
+  `sortValues` sets `binaryOrder: true` for it, because servers often sort text
+  ignoring case or using a locale collation, while Trino compares code points;
+* every sorted field is required and not nullable in the operation's response,
+  or `nullsOrder` (on the operation or on the field in `sortValues`) matches the
+  query's `NULLS FIRST` or `NULLS LAST`: `first`, `last`, `smallest` (`NULLS
+  FIRST` for `ASC`, `NULLS LAST` for `DESC`), or `largest` (`NULLS LAST` for
+  `ASC`, `NULLS FIRST` for `DESC`);
+* for multiple `ORDER BY` columns, `directionParam` is not used and either
+  `sortSeparator` is set for a string `sortParam` or `sortParam` is an array of
+  strings;
 * Trino doesn't apply any other filter to the returned rows;
 * the query doesn't read the columns of `sortParam` and `directionParam`, and
   doesn't filter on them with different values.
@@ -1088,25 +1095,33 @@ only when:
 Otherwise it requests all pages, and Trino sorts the rows. Declare only fields
 that the server sorts the same way as Trino.
 
-For other columns, like `VARCHAR`, the value in `sortValues` can be an object
-with the `sortParam` value in `value`, and `binaryOrder: true`, if the server
-sorts them the same way as Trino. For text, it means comparing code points, so
-`Banana` comes before `apple`:
+For APIs that encode the direction in a single sort parameter (like `-timestamp`
+or `price:desc`), omit `directionParam` and declare `ascendingValue` and/or
+`descendingValue` on each entry in `sortValues`. Dot-separated keys match nested
+object fields, and `sortSeparator` joins multiple columns in `ORDER BY`:
 
 ```yaml
 x-trino:
   sortParam: "sort"
+  sortSeparator: ","
+  nullsOrder: "last"
   sortValues:
-    updated_at: "updated"
+    attributes.timestamp:
+      ascendingValue: "timestamp"
+      descendingValue: "-timestamp"
     login:
-      value: "login"
+      ascendingValue: "login"
+      descendingValue: "-login"
       binaryOrder: true
 ```
 
-Don't set it for a server that returns `apple`, `Banana`, `cherry`, sorting
-them ignoring case, because `ORDER BY login LIMIT 1` would return `apple`
-instead of `Banana`. Every operation declaring the field in `sortValues` must
-set `binaryOrder` for it.
+When `directionParam` is set, the value in `sortValues` is either a string or an
+object with `value` and optional `binaryOrder` or `nullsOrder`. `directionParam`
+can be a string, boolean, or integer parameter.
+
+Don't set `binaryOrder: true` for a server that returns `apple`, `Banana`,
+`cherry`, sorting them ignoring case, because `ORDER BY login LIMIT 1` would
+return `apple` instead of `Banana`.
 
 ### Cursor pagination
 
@@ -1552,9 +1567,10 @@ how they're made.
   ([#5](https://github.com/nineinchnick/trino-openapi/issues/5)).
   `LIMIT` doesn't change the page size sent in requests, and it doesn't stop
   pagination when Trino filters the returned rows. `ORDER BY` is sent only for
-  a single number, boolean, `DATE`, or `TIMESTAMP` column declared in
-  `sortValues` that every response includes, or another column with
-  `binaryOrder` set.
+  columns declared in `sortValues` whose type is ordered like Trino (or has
+  `binaryOrder: true`), and that are non-nullable or declare a matching
+  `nullsOrder`. Multi-column `ORDER BY` requires single-parameter sorting with
+  `sortSeparator` or an array `sortParam`.
 * Pages are requested one after another, unless a
   [split strategy](#reading-pages-concurrently) is set, which reads only pages
   with page numbers concurrently.

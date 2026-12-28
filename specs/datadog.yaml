@@ -146894,6 +146894,12 @@ paths:
         nextCursorPath: $response.body#/meta/page/after
         limitParam: page[limit]
         resultsPath: data
+        sortParam: sort
+        sortValues:
+          attributes.timestamp:
+            ascendingValue: timestamp
+            descendingValue: -timestamp
+        nullsOrder: last
   /api/v2/audit/events/search:
     post:
       description: |-
@@ -147517,6 +147523,13 @@ paths:
         pageParam: page[number]
         pageStart: 1
         resultsPath: data
+        sortParam: sort[field]
+        sortValues:
+          attributes.created_at: created_at
+        directionParam: sort[asc]
+        ascendingValue: "true"
+        descendingValue: "false"
+        nullsOrder: last
     post:
       description: Create a work item
       operationId: CreateCase
@@ -166138,6 +166151,12 @@ paths:
         nextCursorPath: $response.body#/meta/page/after
         limitParam: page[limit]
         resultsPath: data
+        sortParam: sort
+        sortValues:
+          attributes.timestamp:
+            ascendingValue: timestamp
+            descendingValue: -timestamp
+        nullsOrder: last
     post:
       description: |-
         This endpoint allows you to publish events.
@@ -197467,6 +197486,12 @@ paths:
         nextCursorPath: $response.body#/meta/page/after
         limitParam: page[limit]
         resultsPath: data
+        sortParam: sort
+        sortValues:
+          attributes.timestamp:
+            ascendingValue: timestamp
+            descendingValue: -timestamp
+        nullsOrder: last
   /api/v2/logs/events/search:
     post:
       description: |-
@@ -217068,6 +217093,12 @@ paths:
         nextCursorPath: $response.body#/meta/page/after
         limitParam: page[limit]
         resultsPath: data
+        sortParam: sort
+        sortValues:
+          attributes.timestamp:
+            ascendingValue: timestamp
+            descendingValue: -timestamp
+        nullsOrder: last
   /api/v2/rum/events/search:
     post:
       description: |-

@@ -54,7 +54,7 @@ public class OpenApiTableHandle
     private final List<HttpPath> deletePaths;
     private final TupleDomain<ColumnHandle> constraint;
     private final OptionalLong limit;
-    private final Optional<SortItem> sortItem;
+    private final List<SortItem> sortItems;
     private final TupleDomain<ColumnHandle> rowFilter;
     private final String specHash;
 
@@ -66,7 +66,7 @@ public class OpenApiTableHandle
             List<HttpPath> deletePaths,
             TupleDomain<ColumnHandle> constraint,
             OptionalLong limit,
-            Optional<SortItem> sortItem,
+            List<SortItem> sortItems,
             TupleDomain<ColumnHandle> rowFilter,
             String specHash)
     {
@@ -77,7 +77,7 @@ public class OpenApiTableHandle
         this.deletePaths = ImmutableList.copyOf(requireNonNull(deletePaths, "deletePaths is null"));
         this.constraint = requireNonNull(constraint, "constraint is null");
         this.limit = requireNonNull(limit, "limit is null");
-        this.sortItem = requireNonNull(sortItem, "sortItem is null");
+        this.sortItems = ImmutableList.copyOf(requireNonNull(sortItems, "sortItems is null"));
         this.rowFilter = requireNonNull(rowFilter, "rowFilter is null");
         this.specHash = requireNonNull(specHash, "specHash is null");
     }
@@ -93,11 +93,11 @@ public class OpenApiTableHandle
             @JsonProperty("deletePaths") List<HttpPath> deletePaths,
             @JsonProperty("constraint") TupleDomain<ColumnHandle> constraint,
             @JsonProperty("limit") OptionalLong limit,
-            @JsonProperty("sortItem") Optional<SortItem> sortItem,
+            @JsonProperty("sortItems") List<SortItem> sortItems,
             @JsonProperty("rowFilter") TupleDomain<ColumnHandle> rowFilter,
             @JsonProperty("specHash") String specHash)
     {
-        return new OpenApiTableHandle(schemaTableName, selectPaths, insertPaths, updatePaths, deletePaths, constraint, limit, sortItem, rowFilter, specHash);
+        return new OpenApiTableHandle(schemaTableName, selectPaths, insertPaths, updatePaths, deletePaths, constraint, limit, sortItems, rowFilter, specHash);
     }
 
     public static Builder builder(SchemaTableName schemaTableName)
@@ -114,7 +114,7 @@ public class OpenApiTableHandle
                 .setDeletePaths(deletePaths)
                 .setConstraint(constraint)
                 .setLimit(limit)
-                .setSortItem(sortItem)
+                .setSortItems(sortItems)
                 .setRowFilter(rowFilter)
                 .setSpecHash(specHash);
     }
@@ -173,12 +173,12 @@ public class OpenApiTableHandle
     }
 
     /**
-     * The order of rows requested from the server, with the name of the column instead of the name of a symbol in the query plan.
+     * The order of rows requested from the server, with the name of the column (or dot-separated nested field path) instead of the name of a symbol in the query plan.
      */
     @JsonProperty
-    public Optional<SortItem> getSortItem()
+    public List<SortItem> getSortItems()
     {
-        return sortItem;
+        return sortItems;
     }
 
     /**
@@ -217,7 +217,7 @@ public class OpenApiTableHandle
                 && deletePaths.equals(that.deletePaths)
                 && constraint.equals(that.constraint)
                 && limit.equals(that.limit)
-                && sortItem.equals(that.sortItem)
+                && sortItems.equals(that.sortItems)
                 && rowFilter.equals(that.rowFilter)
                 && specHash.equals(that.specHash);
     }
@@ -225,7 +225,7 @@ public class OpenApiTableHandle
     @Override
     public int hashCode()
     {
-        return Objects.hash(schemaTableName, selectPaths, insertPaths, updatePaths, deletePaths, constraint, limit, sortItem, rowFilter, specHash);
+        return Objects.hash(schemaTableName, selectPaths, insertPaths, updatePaths, deletePaths, constraint, limit, sortItems, rowFilter, specHash);
     }
 
     @Override
@@ -237,7 +237,11 @@ public class OpenApiTableHandle
         if (!constraint.isNone() && !constraint.isAll()) {
             builder.append(" constraint=").append(describe(constraint));
         }
-        sortItem.ifPresent(item -> builder.append(" sortOrder=").append(item.getName()).append(' ').append(item.getSortOrder()));
+        if (!sortItems.isEmpty()) {
+            builder.append(" sortOrder=").append(sortItems.stream()
+                    .map(item -> item.getName() + " " + item.getSortOrder())
+                    .collect(joining(", ")));
+        }
         limit.ifPresent(value -> builder.append(" limit=").append(value));
         return builder.toString();
     }
@@ -262,7 +266,7 @@ public class OpenApiTableHandle
                 + SizeOf.estimatedSizeOf(deletePaths, HttpPath::getRetainedSizeInBytes)
                 + constraint.getRetainedSizeInBytes(column -> ((OpenApiColumnHandle) column).getRetainedSizeInBytes())
                 + SizeOf.sizeOf(limit)
-                + SizeOf.sizeOf(sortItem, item -> SORT_ITEM_INSTANCE_SIZE + SizeOf.estimatedSizeOf(item.getName()))
+                + SizeOf.estimatedSizeOf(sortItems, item -> SORT_ITEM_INSTANCE_SIZE + SizeOf.estimatedSizeOf(item.getName()))
                 + rowFilter.getRetainedSizeInBytes(column -> ((OpenApiColumnHandle) column).getRetainedSizeInBytes())
                 + SizeOf.estimatedSizeOf(specHash);
     }
@@ -281,11 +285,11 @@ public class OpenApiTableHandle
                 .build();
     }
 
-    public OpenApiTableHandle cloneWithTopN(SortItem sortItem, long limit)
+    public OpenApiTableHandle cloneWithTopN(List<SortItem> sortItems, long limit)
     {
         return toBuilder()
                 .setLimit(OptionalLong.of(limit))
-                .setSortItem(Optional.of(sortItem))
+                .setSortItems(sortItems)
                 .build();
     }
 
@@ -417,7 +421,7 @@ public class OpenApiTableHandle
         private List<HttpPath> deletePaths = ImmutableList.of();
         private TupleDomain<ColumnHandle> constraint = TupleDomain.none();
         private OptionalLong limit = OptionalLong.empty();
-        private Optional<SortItem> sortItem = Optional.empty();
+        private List<SortItem> sortItems = ImmutableList.of();
         private TupleDomain<ColumnHandle> rowFilter = TupleDomain.all();
         private String specHash = "";
 
@@ -462,9 +466,9 @@ public class OpenApiTableHandle
             return this;
         }
 
-        public Builder setSortItem(Optional<SortItem> sortItem)
+        public Builder setSortItems(List<SortItem> sortItems)
         {
-            this.sortItem = requireNonNull(sortItem, "sortItem is null");
+            this.sortItems = requireNonNull(sortItems, "sortItems is null");
             return this;
         }
 
@@ -482,7 +486,7 @@ public class OpenApiTableHandle
 
         public OpenApiTableHandle build()
         {
-            return new OpenApiTableHandle(schemaTableName, selectPaths, insertPaths, updatePaths, deletePaths, constraint, limit, sortItem, rowFilter, specHash);
+            return new OpenApiTableHandle(schemaTableName, selectPaths, insertPaths, updatePaths, deletePaths, constraint, limit, sortItems, rowFilter, specHash);
         }
     }
 }

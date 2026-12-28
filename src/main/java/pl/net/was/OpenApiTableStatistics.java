@@ -210,7 +210,7 @@ final class OpenApiTableStatistics
         OpenApiTableHandle probeTable = table.toBuilder()
                 .setConstraint(probeConstraint)
                 .setLimit(OptionalLong.empty())
-                .setSortItem(Optional.empty())
+                .setSortItems(List.of())
                 .build();
         if (!client.canProbeRowCount(probeTable, httpPath)) {
             return Estimate.unknown();

@@ -16,11 +16,15 @@ package pl.net.was;
 
 import com.fasterxml.jackson.annotation.JsonCreator;
 import com.fasterxml.jackson.annotation.JsonProperty;
+import com.google.common.collect.ImmutableList;
 import io.airlift.slice.SizeOf;
 import io.trino.spi.connector.ColumnHandle;
 import io.trino.spi.type.Type;
 
+import java.util.List;
 import java.util.Objects;
+
+import static java.util.Objects.requireNonNull;
 
 public class OpenApiColumnHandle
         implements ColumnHandle
@@ -29,12 +33,22 @@ public class OpenApiColumnHandle
 
     private final String name;
     private final Type type;
+    private final List<String> dereferenceNames;
 
-    @JsonCreator
     public OpenApiColumnHandle(String name, Type type)
     {
-        this.name = name;
-        this.type = type;
+        this(name, type, List.of());
+    }
+
+    @JsonCreator
+    public OpenApiColumnHandle(
+            @JsonProperty("name") String name,
+            @JsonProperty("type") Type type,
+            @JsonProperty("dereferenceNames") List<String> dereferenceNames)
+    {
+        this.name = requireNonNull(name, "name is null");
+        this.type = requireNonNull(type, "type is null");
+        this.dereferenceNames = dereferenceNames == null ? ImmutableList.of() : ImmutableList.copyOf(dereferenceNames);
     }
 
     @JsonProperty
@@ -49,6 +63,22 @@ public class OpenApiColumnHandle
         return type;
     }
 
+    @JsonProperty
+    public List<String> getDereferenceNames()
+    {
+        return dereferenceNames;
+    }
+
+    public boolean isDereferenced()
+    {
+        return !dereferenceNames.isEmpty();
+    }
+
+    public String getFieldPath()
+    {
+        return dereferenceNames.isEmpty() ? name : name + "." + String.join(".", dereferenceNames);
+    }
+
     @Override
     public boolean equals(Object o)
     {
@@ -60,18 +90,20 @@ public class OpenApiColumnHandle
         }
         OpenApiColumnHandle that = (OpenApiColumnHandle) o;
         return Objects.equals(name, that.name)
-                && Objects.equals(type, that.type);
+                && Objects.equals(type, that.type)
+                && Objects.equals(dereferenceNames, that.dereferenceNames);
     }
 
     @Override
     public int hashCode()
     {
-        return Objects.hash(name, type);
+        return Objects.hash(name, type, dereferenceNames);
     }
 
     public long getRetainedSizeInBytes()
     {
         return (long) INSTANCE_SIZE
-                + SizeOf.estimatedSizeOf(this.name);
+                + SizeOf.estimatedSizeOf(this.name)
+                + SizeOf.estimatedSizeOf(this.dereferenceNames, SizeOf::estimatedSizeOf);
     }
 }

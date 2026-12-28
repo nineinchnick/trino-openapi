@@ -21,6 +21,7 @@ import io.trino.spi.connector.ConnectorTableHandle;
 import io.trino.spi.connector.Constraint;
 import io.trino.spi.connector.ConstraintApplicationResult;
 import io.trino.spi.connector.SortItem;
+import io.trino.spi.connector.SortOrder;
 import io.trino.spi.predicate.Domain;
 import io.trino.spi.predicate.TupleDomain;
 import org.junit.jupiter.api.Test;
@@ -70,7 +71,7 @@ class TestOpenApiTableHandle
                 handle.toBuilder().setDeletePaths(List.of()).build(),
                 handle.toBuilder().setConstraint(TupleDomain.none()).build(),
                 handle.toBuilder().setLimit(OptionalLong.empty()).build(),
-                handle.toBuilder().setSortItem(Optional.empty()).build(),
+                handle.toBuilder().setSortItems(List.of()).build(),
                 handle.toBuilder().setRowFilter(TupleDomain.all()).build(),
                 handle.toBuilder().setSpecHash("other").build()))
                 .allSatisfy(different -> assertThat(different).isNotEqualTo(handle));
@@ -88,12 +89,39 @@ class TestOpenApiTableHandle
                 handle.toBuilder().setDeletePaths(List.of()).build(),
                 handle.toBuilder().setConstraint(TupleDomain.none()).build(),
                 handle.toBuilder().setLimit(OptionalLong.empty()).build(),
-                handle.toBuilder().setSortItem(Optional.empty()).build(),
+                handle.toBuilder().setSortItems(List.of()).build(),
                 handle.toBuilder().setRowFilter(TupleDomain.all()).build(),
                 handle.toBuilder().setSpecHash("").build()))
                 .allSatisfy(smaller -> assertThat(smaller.getRetainedSizeInBytes()).isLessThan(handle.getRetainedSizeInBytes()));
-        assertThat(handle.getRetainedSizeInBytes() - handle.toBuilder().setSortItem(Optional.empty()).build().getRetainedSizeInBytes())
-                .isEqualTo(SizeOf.OPTIONAL_INSTANCE_SIZE + SizeOf.instanceSize(SortItem.class) + SizeOf.estimatedSizeOf("id"));
+        assertThat(handle.getRetainedSizeInBytes() - handle.toBuilder().setSortItems(List.of()).build().getRetainedSizeInBytes())
+                .isEqualTo(SizeOf.estimatedSizeOf(List.of(new SortItem("id", ASC_NULLS_LAST)), item -> SizeOf.instanceSize(SortItem.class) + SizeOf.estimatedSizeOf(item.getName()))
+                        - SizeOf.estimatedSizeOf(List.<SortItem>of(), _ -> 0L));
+    }
+
+    @Test
+    void testToStringWithMultipleSortItems()
+    {
+        OpenApiTableHandle handle = itemsHandle().cloneWithTopN(
+                List.of(new SortItem("price", SortOrder.DESC_NULLS_LAST), new SortItem("attributes.created_at", ASC_NULLS_LAST)),
+                5);
+
+        assertThat(handle.toString())
+                .contains("sortOrder=price DESC NULLS LAST, attributes.created_at ASC NULLS LAST")
+                .contains("limit=5");
+    }
+
+    @Test
+    void testDereferencedColumnHandle()
+    {
+        OpenApiColumnHandle base = new OpenApiColumnHandle("attributes", BIGINT);
+        OpenApiColumnHandle nested = new OpenApiColumnHandle("attributes", BIGINT, List.of("timestamp"));
+
+        assertThat(base.isDereferenced()).isFalse();
+        assertThat(base.getFieldPath()).isEqualTo("attributes");
+        assertThat(nested.isDereferenced()).isTrue();
+        assertThat(nested.getFieldPath()).isEqualTo("attributes.timestamp");
+        assertThat(nested).isNotEqualTo(base);
+        assertThat(nested.getRetainedSizeInBytes()).isGreaterThan(base.getRetainedSizeInBytes());
     }
 
     @Test
@@ -156,7 +184,7 @@ class TestOpenApiTableHandle
                 .setDeletePaths(List.of(new HttpPath(DELETE, "/items/{id}")))
                 .setConstraint(ID_EQUALS_ONE)
                 .setLimit(OptionalLong.of(10))
-                .setSortItem(Optional.of(new SortItem("id", ASC_NULLS_LAST)))
+                .setSortItems(List.of(new SortItem("id", ASC_NULLS_LAST)))
                 .setRowFilter(ID_EQUALS_ONE)
                 .setSpecHash("hash")
                 .build();

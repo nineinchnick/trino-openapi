@@ -167,6 +167,11 @@ public class OpenApiSpec
     private static final String SORT_DIRECTION_PARAM = "directionParam";
     private static final String SORT_ASCENDING_VALUE = "ascendingValue";
     private static final String SORT_DESCENDING_VALUE = "descendingValue";
+    private static final String SORT_SEPARATOR = "sortSeparator";
+    private static final String SORT_NULLS_ORDER = "nullsOrder";
+    private static final String NULLS_ORDERS = Arrays.stream(Sorting.NullsOrder.values())
+            .map(order -> order.name().toLowerCase(Locale.ENGLISH))
+            .collect(joining(", "));
     private static final String RANGE_FILTERS = "rangeFilters";
     private static final String RANGE_LOWER_PARAM = "lowerParam";
     private static final String RANGE_LOWER_INCLUSIVE = "lowerInclusive";
@@ -878,6 +883,37 @@ public class OpenApiSpec
             }
         }
         return findMatchingSchemas(stats.parameterSchemas(), column.getParameterName(httpPath), column.getType());
+    }
+
+    public boolean isResponseFieldRequired(SchemaTableName name, HttpPath httpPath, OpenApiColumn baseColumn, List<String> dereferenceNames)
+    {
+        if (!baseColumn.getResponseRequiredPaths().contains(httpPath)) {
+            return false;
+        }
+        if (dereferenceNames.isEmpty()) {
+            return true;
+        }
+        List<Schema<?>> schemas = getSelectColumnSchemas(name, httpPath, baseColumn);
+        if (schemas.isEmpty()) {
+            return false;
+        }
+        for (Schema<?> schema : schemas) {
+            Schema<?> current = schema;
+            for (String segment : dereferenceNames) {
+                if (current == null || current.getRequired() == null || !current.getRequired().contains(segment)) {
+                    return false;
+                }
+                Map<String, Schema> properties = current.getProperties();
+                if (properties == null || !properties.containsKey(segment)) {
+                    return false;
+                }
+                current = properties.get(segment);
+                if (current == null || isNullable(current, false)) {
+                    return false;
+                }
+            }
+        }
+        return true;
     }
 
     private static List<Schema<?>> findMatchingSchemas(ListMultimap<String, TypeTuple> schemas, String name, Type type)
@@ -2121,30 +2157,97 @@ public class OpenApiSpec
         if (sortParam == null) {
             return Optional.empty();
         }
-        Map<?, ?> sortValues = rawExtension instanceof Map<?, ?> map && map.get(SORT_VALUES) instanceof Map<?, ?> values ? values : ImmutableMap.of();
-        ImmutableMap.Builder<String, String> sortParamValues = ImmutableMap.builder();
-        ImmutableSet.Builder<String> binaryOrderFields = ImmutableSet.builder();
+        Map<?, ?> rawMap = rawExtension instanceof Map<?, ?> map ? map : ImmutableMap.of();
+        Optional<String> directionParam = Optional.ofNullable(specExtension.get(SORT_DIRECTION_PARAM));
+        Optional<String> ascendingValue = getOptionalScalarString(rawMap, SORT_ASCENDING_VALUE);
+        Optional<String> descendingValue = getOptionalScalarString(rawMap, SORT_DESCENDING_VALUE);
+        Optional<String> sortSeparator = Optional.ofNullable(specExtension.get(SORT_SEPARATOR));
+        Optional<Sorting.NullsOrder> nullsOrder = getNullsOrder(rawMap);
+        if (directionParam.isEmpty()) {
+            checkSpec(ascendingValue.isEmpty() && descendingValue.isEmpty(), "%s is required with %s and %s", SORT_DIRECTION_PARAM, SORT_ASCENDING_VALUE, SORT_DESCENDING_VALUE);
+        }
+        Map<?, ?> sortValues = rawMap.get(SORT_VALUES) instanceof Map<?, ?> values ? values : ImmutableMap.of();
+        ImmutableMap.Builder<String, Sorting.SortField> sortFields = ImmutableMap.builder();
         for (Map.Entry<?, ?> sortValue : sortValues.entrySet()) {
             String field = sortValue.getKey().toString();
             checkSpec(sortValue.getValue() != null, "Invalid value of %s for %s: expected a value of %s or an object", SORT_VALUES, field, SORT_PARAM);
             if (!(sortValue.getValue() instanceof Map<?, ?> properties)) {
-                sortParamValues.put(field, sortValue.getValue().toString());
+                checkSpec(directionParam.isPresent(), "Invalid value of %s for %s: %s is required when using a single value", SORT_VALUES, field, SORT_DIRECTION_PARAM);
+                sortFields.put(field, Sorting.SortField.ofValue(sortValue.getValue().toString()));
                 continue;
             }
-            checkSpec(properties.get(SORT_VALUE) != null, "Invalid value of %s for %s: %s is required", SORT_VALUES, field, SORT_VALUE);
-            sortParamValues.put(field, properties.get(SORT_VALUE).toString());
-            if (getBoolean(properties, SORT_BINARY_ORDER).orElse(false)) {
-                binaryOrderFields.add(field);
+            Optional<String> value = getOptionalScalarString(properties, SORT_VALUE);
+            Optional<String> fieldAscending = getOptionalScalarString(properties, SORT_ASCENDING_VALUE);
+            Optional<String> fieldDescending = getOptionalScalarString(properties, SORT_DESCENDING_VALUE);
+            boolean binaryOrder = getBoolean(properties, SORT_BINARY_ORDER).orElse(false);
+            Optional<Sorting.NullsOrder> fieldNullsOrder = getNullsOrder(properties);
+            checkSpec(
+                    !(value.isPresent() && (fieldAscending.isPresent() || fieldDescending.isPresent())),
+                    "Invalid value of %s for %s: %s can't be used with %s or %s",
+                    SORT_VALUES,
+                    field,
+                    SORT_VALUE,
+                    SORT_ASCENDING_VALUE,
+                    SORT_DESCENDING_VALUE);
+            if (directionParam.isPresent()) {
+                checkSpec(
+                        fieldAscending.isEmpty() && fieldDescending.isEmpty(),
+                        "Invalid value of %s for %s: %s and %s can't be used with %s",
+                        SORT_VALUES,
+                        field,
+                        SORT_ASCENDING_VALUE,
+                        SORT_DESCENDING_VALUE,
+                        SORT_DIRECTION_PARAM);
+                checkSpec(value.isPresent(), "Invalid value of %s for %s: %s is required", SORT_VALUES, field, SORT_VALUE);
             }
+            else {
+                checkSpec(value.isEmpty(), "Invalid value of %s for %s: %s requires %s", SORT_VALUES, field, SORT_VALUE, SORT_DIRECTION_PARAM);
+                checkSpec(
+                        fieldAscending.isPresent() || fieldDescending.isPresent(),
+                        "Invalid value of %s for %s: %s or %s is required",
+                        SORT_VALUES,
+                        field,
+                        SORT_ASCENDING_VALUE,
+                        SORT_DESCENDING_VALUE);
+            }
+            sortFields.put(field, Sorting.SortField.builder()
+                    .setValue(value)
+                    .setAscendingValue(fieldAscending)
+                    .setDescendingValue(fieldDescending)
+                    .setBinaryOrder(binaryOrder)
+                    .setNullsOrder(fieldNullsOrder)
+                    .build());
         }
         return Optional.of(Sorting.builder()
                 .setSortParam(sortParam)
-                .setSortValues(sortParamValues.buildOrThrow())
-                .setBinaryOrderFields(binaryOrderFields.build())
-                .setDirectionParam(specExtension.get(SORT_DIRECTION_PARAM))
-                .setAscendingValue(specExtension.get(SORT_ASCENDING_VALUE))
-                .setDescendingValue(specExtension.get(SORT_DESCENDING_VALUE))
+                .setSortValues(sortFields.buildOrThrow())
+                .setDirectionParam(directionParam)
+                .setAscendingValue(ascendingValue)
+                .setDescendingValue(descendingValue)
+                .setSortSeparator(sortSeparator)
+                .setNullsOrder(nullsOrder)
                 .build());
+    }
+
+    private static Optional<String> getOptionalScalarString(Map<?, ?> properties, String key)
+    {
+        Object value = properties.get(key);
+        if (value == null) {
+            return Optional.empty();
+        }
+        checkSpec(!(value instanceof Map<?, ?>) && !(value instanceof Collection<?>), "Invalid value of %s: %s", key, value);
+        return Optional.of(value.toString());
+    }
+
+    private static Optional<Sorting.NullsOrder> getNullsOrder(Map<?, ?> properties)
+    {
+        Object value = properties.get(SORT_NULLS_ORDER);
+        if (value == null) {
+            return Optional.empty();
+        }
+        Optional<Sorting.NullsOrder> nullsOrder = Enums.getIfPresent(Sorting.NullsOrder.class, value.toString().trim().toUpperCase(Locale.ENGLISH)).toJavaUtil();
+        checkSpec(nullsOrder.isPresent(), "Invalid value of %s: '%s', must be one of: %s", SORT_NULLS_ORDER, value, NULLS_ORDERS);
+        return nullsOrder;
     }
 
     private static Optional<SplitStrategy> getSplitStrategy(Object specExtension)

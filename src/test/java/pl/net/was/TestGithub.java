@@ -706,7 +706,7 @@ public class TestGithub
         TableScanNode scan = (TableScanNode) searchFrom(result.queryPlan().orElseThrow().getRoot())
                 .whereIsInstanceOfAny(TableScanNode.class)
                 .findOnlyElement();
-        assertThat(((OpenApiTableHandle) scan.getTable().connectorHandle()).getSortItem()).isPresent();
+        assertThat(((OpenApiTableHandle) scan.getTable().connectorHandle()).getSortItems()).isNotEmpty();
     }
 
     @Test
