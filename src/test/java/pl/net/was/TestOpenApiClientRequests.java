@@ -1759,6 +1759,17 @@ class TestOpenApiClientRequests
     }
 
     @Test
+    void testZeroBasedPagination()
+            throws IOException
+    {
+        responses.add(respond(200, "{\"results\":[{\"id\":1}],\"total\":2}"));
+        responses.add(respond(200, "{\"results\":[{\"id\":2}],\"total\":2}"));
+
+        assertThat(getRows(newConfig(withPagination(PAGED_SPEC, "pageStart: 0")), "paged", null)).hasSize(2);
+        assertThat(requestUris).containsExactly(URI.create("/paged?page=0"), URI.create("/paged?page=1"));
+    }
+
+    @Test
     void testOffsetPagination()
             throws IOException
     {

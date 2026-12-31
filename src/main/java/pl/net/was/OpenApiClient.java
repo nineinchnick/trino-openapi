@@ -274,7 +274,7 @@ public class OpenApiClient
         // so they're read one after another, in a single split, because servers can return fewer results than requested
         PageGetter pageGetter = offsetColumn.isPresent()
                 ? (page, readResults) -> getPage(credentials, withPage(pagedTable, offsetColumn.get(), readResults), httpPath, pathWithParams.getValue(), page == 1, revalidateCachedResponses)
-                : (page, _) -> getPage(credentials, withPage(pagedTable, pageColumn.get(), page), httpPath, pathWithParams.getValue(), page == 1, revalidateCachedResponses);
+                : (page, _) -> getPage(credentials, withPage(pagedTable, pageColumn.get(), pagination.pageNumber(page)), httpPath, pathWithParams.getValue(), page == 1, revalidateCachedResponses);
         return pageIterator(
                 pageGetter,
                 split.getFirstPage() - 1,
@@ -538,7 +538,7 @@ public class OpenApiClient
         }
         // servers often return the last page for every page number past it, so only a total tells a split that it started past the last page
         Pagination pagination = openApiSpec.getPaginations(table.getSchemaTableName()).getOrDefault(httpPath, Pagination.none());
-        boolean hasTotalPages = pagination.totalPagesPath().isPresent();
+        boolean hasTotalPages = pagination.hasPageCount();
         if (!hasTotalPages && pagination.totalResultsPath().isEmpty()) {
             return false;
         }
@@ -550,11 +550,11 @@ public class OpenApiClient
     {
         HttpPath httpPath = selectPath(table, table.getSelectPaths(), column -> getFilter(column, table.getConstraint())).getKey();
         Pagination pagination = openApiSpec.getPaginations(table.getSchemaTableName()).getOrDefault(httpPath, Pagination.none());
-        if (pagination.totalResultsPath().isEmpty() && pagination.totalPagesPath().isEmpty()) {
+        if (pagination.totalResultsPath().isEmpty() && !pagination.hasPageCount()) {
             return Optional.empty();
         }
         return getUnfilteredPageColumn(table, httpPath)
-                .map(pageColumn -> withPage(table, pageColumn, 1));
+                .map(pageColumn -> withPage(table, pageColumn, pagination.pageStart()));
     }
 
     public List<OpenApiSplit> getSplitsAfterFirstPage(ConnectorSession session, OpenApiTableHandle table, ProbeLimit probeLimit, boolean revalidateCachedResponses)
@@ -571,7 +571,7 @@ public class OpenApiClient
         // the number of pages can be calculated from the total number of results of a smaller page only if the page size is known,
         // and the total number of pages would be calculated for the smaller page
         if (probeLimit.limit().isPresent() && limitColumn.isPresent() && pageSize.isPresent() && pagination.totalResultsPath().isPresent()) {
-            OpenApiTableHandle probeTable = withLimit(withPage(table, pageColumn, 1), limitColumn.get(), probeLimit.limit().orElseThrow());
+            OpenApiTableHandle probeTable = withLimit(withPage(table, pageColumn, pagination.pageStart()), limitColumn.get(), probeLimit.limit().orElseThrow());
             ResultsPage probe = getPage(credentials, probeTable, httpPath, pathWithParams.getValue(), true, revalidateCachedResponses);
             serverPageSize = pageSize.orElseThrow();
             pageCount = probe.totalResults().isPresent() && serverPageSize > 0
@@ -580,7 +580,7 @@ public class OpenApiClient
         }
         else {
             // the first page is also read by its own split, because rows can't be sent in splits
-            ResultsPage firstPage = getPage(credentials, withPage(table, pageColumn, 1), httpPath, pathWithParams.getValue(), true, revalidateCachedResponses);
+            ResultsPage firstPage = getPage(credentials, withPage(table, pageColumn, pagination.pageStart()), httpPath, pathWithParams.getValue(), true, revalidateCachedResponses);
             serverPageSize = Iterables.size(firstPage.rows());
             pageCount = getPageCount(firstPage, pageSize);
         }
@@ -595,7 +595,7 @@ public class OpenApiClient
             lastPage = min(lastPage, ceilDiv(pagination.maxResults().orElseThrow(), serverPageSize));
         }
         return LongStream.rangeClosed(2, lastPage)
-                .mapToObj(page -> new OpenApiSplit(withPage(table, pageColumn, page)))
+                .mapToObj(page -> new OpenApiSplit(withPage(table, pageColumn, pagination.pageNumber(page))))
                 .collect(toImmutableList());
     }
 
@@ -605,7 +605,7 @@ public class OpenApiClient
             return false;
         }
         Pagination pagination = openApiSpec.getPaginations(table.getSchemaTableName()).getOrDefault(httpPath, Pagination.none());
-        if (pagination.totalResultsPath().isEmpty() && pagination.totalPagesPath().isEmpty()) {
+        if (pagination.totalResultsPath().isEmpty() && !pagination.hasPageCount()) {
             return false;
         }
         Optional<OpenApiColumn> pageColumn = getPageColumn(table, httpPath);
@@ -645,7 +645,7 @@ public class OpenApiClient
                 .orElse(defaultProbeLimit);
         OpenApiTableHandle requestTable = table;
         if (pageColumn.isPresent()) {
-            requestTable = withPage(requestTable, pageColumn.get(), 1);
+            requestTable = withPage(requestTable, pageColumn.get(), pagination.pageStart());
         }
         else if (offsetColumn.isPresent()) {
             requestTable = withPage(requestTable, offsetColumn.get(), 0);
@@ -1886,9 +1886,25 @@ public class OpenApiClient
             return new ResultsPage(
                     convertJson(request, table, httpPath, resultsPointer, jsonNode),
                     getLong(request, response, jsonNode, "totalResultsPath", pagination.totalResultsPath()),
-                    getLong(request, response, jsonNode, "totalPagesPath", pagination.totalPagesPath()),
+                    getTotalPages(request, response, jsonNode),
                     getBoolean(response, jsonNode, pagination.hasMorePath()),
                     getNextCursor(request, response, jsonNode));
+        }
+
+        private OptionalLong getTotalPages(Request request, Response response, JsonNode jsonNode)
+        {
+            if (pagination.lastPagePath().isEmpty()) {
+                return getLong(request, response, jsonNode, "totalPagesPath", pagination.totalPagesPath());
+            }
+            OptionalLong lastPage = getLong(request, response, jsonNode, "lastPagePath", pagination.lastPagePath());
+            if (lastPage.isEmpty() || pagination.pageStart() == 1) {
+                return lastPage;
+            }
+            long lastPageNumber = lastPage.orElseThrow();
+            if (lastPageNumber == Long.MAX_VALUE) {
+                throw new TrinoException(OPENAPI_INVALID_RESPONSE, "Page count exceeds the supported range");
+            }
+            return OptionalLong.of(lastPageNumber + 1);
         }
 
         private static JsonNode readJson(Request request, Response response)

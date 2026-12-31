@@ -22,9 +22,11 @@ import static com.google.common.base.Preconditions.checkArgument;
 import static java.util.Objects.requireNonNull;
 
 public record Pagination(
+        int pageStart,
         Optional<String> limitParam,
         Optional<ResponsePath> totalResultsPath,
         Optional<ResponsePath> totalPagesPath,
+        Optional<ResponsePath> lastPagePath,
         Optional<ResponsePath> hasMorePath,
         Optional<String> cursorParam,
         Optional<ResponsePath> nextCursorPath,
@@ -41,9 +43,12 @@ public record Pagination(
 
     public Pagination
     {
+        checkArgument(pageStart == 0 || pageStart == 1, "pageStart must be 0 or 1");
         requireNonNull(limitParam, "limitParam is null");
         requireNonNull(totalResultsPath, "totalResultsPath is null");
         requireNonNull(totalPagesPath, "totalPagesPath is null");
+        requireNonNull(lastPagePath, "lastPagePath is null");
+        checkArgument(lastPagePath.isEmpty() || totalPagesPath.isEmpty(), "lastPagePath can't be used with totalPagesPath");
         requireNonNull(hasMorePath, "hasMorePath is null");
         requireNonNull(cursorParam, "cursorParam is null");
         requireNonNull(nextCursorPath, "nextCursorPath is null");
@@ -73,11 +78,24 @@ public record Pagination(
         return new Builder();
     }
 
+    public boolean hasPageCount()
+    {
+        return totalPagesPath.isPresent() || lastPagePath.isPresent();
+    }
+
+    // Split positions, page counts and limits always use one-based ordinals.
+    public long pageNumber(long ordinal)
+    {
+        return ordinal - 1 + pageStart;
+    }
+
     public static class Builder
     {
+        private int pageStart = 1;
         private Optional<String> limitParam = Optional.empty();
         private Optional<ResponsePath> totalResultsPath = Optional.empty();
         private Optional<ResponsePath> totalPagesPath = Optional.empty();
+        private Optional<ResponsePath> lastPagePath = Optional.empty();
         private Optional<ResponsePath> hasMorePath = Optional.empty();
         private Optional<String> cursorParam = Optional.empty();
         private Optional<ResponsePath> nextCursorPath = Optional.empty();
@@ -91,6 +109,12 @@ public record Pagination(
         private Optional<ProbeLimit> probeLimit = Optional.empty();
 
         private Builder() {}
+
+        public Builder setPageStart(int pageStart)
+        {
+            this.pageStart = pageStart;
+            return this;
+        }
 
         public Builder setLimitParam(Optional<String> limitParam)
         {
@@ -107,6 +131,12 @@ public record Pagination(
         public Builder setTotalPagesPath(Optional<ResponsePath> totalPagesPath)
         {
             this.totalPagesPath = requireNonNull(totalPagesPath, "totalPagesPath is null");
+            return this;
+        }
+
+        public Builder setLastPagePath(Optional<ResponsePath> lastPagePath)
+        {
+            this.lastPagePath = requireNonNull(lastPagePath, "lastPagePath is null");
             return this;
         }
 
@@ -178,7 +208,7 @@ public record Pagination(
 
         public Pagination build()
         {
-            return new Pagination(limitParam, totalResultsPath, totalPagesPath, hasMorePath, cursorParam, nextCursorPath, nextPageLinkHeader, offsetParam, maxPages, maxResults, sorting, splitStrategy, strideSplits, probeLimit);
+            return new Pagination(pageStart, limitParam, totalResultsPath, totalPagesPath, lastPagePath, hasMorePath, cursorParam, nextCursorPath, nextPageLinkHeader, offsetParam, maxPages, maxResults, sorting, splitStrategy, strideSplits, probeLimit);
         }
     }
 }

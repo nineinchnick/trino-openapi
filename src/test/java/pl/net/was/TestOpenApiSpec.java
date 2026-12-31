@@ -1392,7 +1392,7 @@ class TestOpenApiSpec
         OpenApiTableHandle auditSearchHandle = spec.getTableHandle(schemaTableName(SCHEMA_NAME, "api_v2_audit_events_search"));
         Assertions.assertThat(auditSearchHandle.getSelectPaths()).containsExactly(auditSearchPath);
         Assertions.assertThat(auditSearchHandle.getInsertPaths()).isEmpty();
-        // only page numbers starting from 1 are supported, so the patch keeps pageParam only where pageStart is 1
+        // the Datadog patch keeps pageParam only where pageStart is 1
         Assertions.assertThat(spec.getTables().get("api_v2_cases"))
                 .filteredOn(OpenApiColumn::isPageNumber)
                 .extracting(OpenApiColumn::getName)
@@ -2837,6 +2837,15 @@ class TestOpenApiSpec
                 .containsExactly(Map.entry(new HttpPath(PathItem.HttpMethod.GET, "/items"), JsonPointer.compile("/results")));
         // without errorPath, error messages must not include the response body
         Assertions.assertThat(spec.getErrorPointers(schemaTableName(SCHEMA_NAME, "items"))).isEmpty();
+        Assertions.assertThatThrownBy(() -> parseSpec(specContents.replace("maxPages: 10", "lastPagePath: last")))
+                .isInstanceOf(TrinoException.class)
+                .hasMessage("lastPagePath can't be used with totalPagesPath");
+        Assertions.assertThatThrownBy(() -> parseSpec(specContents.replace("maxPages: 10", "pageStart: 0.5")))
+                .isInstanceOf(TrinoException.class)
+                .hasMessage("pageStart must be 0 or 1");
+        Assertions.assertThatThrownBy(() -> parseSpec(specContents.replace("pageParam: page", "pageStart: 0")))
+                .isInstanceOf(TrinoException.class)
+                .hasMessage("pageStart requires pageParam");
         Assertions.assertThatThrownBy(() -> parseSpec(specContents.replace("maxPages: 10", "maxPages: many")))
                 .isInstanceOfSatisfying(TrinoException.class, e -> Assertions.assertThat(e.getErrorCode()).isEqualTo(OPENAPI_INVALID_SPEC.toErrorCode()))
                 .hasMessage("Invalid value of maxPages: many");
