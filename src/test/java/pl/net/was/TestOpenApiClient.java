@@ -164,6 +164,20 @@ class TestOpenApiClient
     }
 
     @Test
+    void shouldIncludeLastZeroBasedPage()
+            throws IOException
+    {
+        OpenApiSpec spec = loadPagedSpec("pageStart: 0\n        lastPagePath: $response.body#/last");
+        OpenApiClient client = createPagedClient(spec, "{\"last\": 2, \"results\": [{\"name\": \"a\"}]}");
+        OpenApiTableHandle table = getPagedTable(spec);
+
+        assertThat(getFilter(new OpenApiSplit(client.getFirstPageWithTotals(table).orElseThrow()), "page")).isEqualTo(0L);
+        assertThat(client.getSplitsAfterFirstPage(SESSION, table, ProbeLimit.NONE, false))
+                .extracting(split -> getFilter(split, "page"))
+                .containsExactly(1L, 2L);
+    }
+
+    @Test
     void shouldLimitSplitsToMaxPages()
             throws IOException
     {

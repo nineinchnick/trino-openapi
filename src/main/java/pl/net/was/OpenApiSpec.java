@@ -143,8 +143,10 @@ public class OpenApiSpec
     private static final String PAGINATION_TOTAL_RESULTS_PATH = "totalResultsPath";
     private static final String ERROR_PATH = "errorPath";
     private static final String PAGINATION_PAGE_PARAM = "pageParam";
+    private static final String PAGINATION_PAGE_START = "pageStart";
     private static final String PAGINATION_LIMIT_PARAM = "limitParam";
     private static final String PAGINATION_TOTAL_PAGES_PATH = "totalPagesPath";
+    private static final String PAGINATION_LAST_PAGE_PATH = "lastPagePath";
     private static final String PAGINATION_HAS_MORE_PATH = "hasMorePath";
     private static final String PAGINATION_CURSOR_PARAM = "cursorParam";
     private static final String PAGINATION_NEXT_CURSOR_PATH = "nextCursorPath";
@@ -2089,9 +2091,11 @@ public class OpenApiSpec
                             // pagination and sorting options validate their combinations
                             try {
                                 return Pagination.builder()
+                                        .setPageStart(getPageStart(rawExtension, specExtension))
                                         .setLimitParam(Optional.ofNullable(specExtension.get(PAGINATION_LIMIT_PARAM)))
                                         .setTotalResultsPath(responsePath(specExtension, PAGINATION_TOTAL_RESULTS_PATH))
                                         .setTotalPagesPath(responsePath(specExtension, PAGINATION_TOTAL_PAGES_PATH))
+                                        .setLastPagePath(responsePath(specExtension, PAGINATION_LAST_PAGE_PATH))
                                         .setHasMorePath(responsePath(specExtension, PAGINATION_HAS_MORE_PATH))
                                         .setCursorParam(Optional.ofNullable(specExtension.get(PAGINATION_CURSOR_PARAM)))
                                         .setNextCursorPath(responsePath(specExtension, PAGINATION_NEXT_CURSOR_PATH))
@@ -2114,12 +2118,26 @@ public class OpenApiSpec
     private static void validatePageParam(Map<String, String> specExtension, boolean nextPageLinkHeader, HttpPath httpPath)
     {
         if (!specExtension.containsKey(PAGINATION_PAGE_PARAM)) {
+            checkSpec(!specExtension.containsKey(PAGINATION_LAST_PAGE_PATH), "lastPagePath requires pageParam");
             return;
         }
         // a page is requested either by its number, the number of results before it, or the cursor or the link from the previous page
         checkSpec(!specExtension.containsKey(PAGINATION_CURSOR_PARAM), "Invalid %s extension of %s: %s can't be used with %s", SPEC_EXTENSION, httpPath, PAGINATION_CURSOR_PARAM, PAGINATION_PAGE_PARAM);
         checkSpec(!specExtension.containsKey(PAGINATION_OFFSET_PARAM), "Invalid %s extension of %s: %s can't be used with %s", SPEC_EXTENSION, httpPath, PAGINATION_OFFSET_PARAM, PAGINATION_PAGE_PARAM);
         checkSpec(!nextPageLinkHeader, "Invalid %s extension of %s: %s can't be used with %s", SPEC_EXTENSION, httpPath, PAGINATION_NEXT_PAGE_LINK_HEADER, PAGINATION_PAGE_PARAM);
+    }
+
+    private static int getPageStart(Object rawExtension, Map<String, String> specExtension)
+    {
+        if (!(rawExtension instanceof Map<?, ?> map) || !map.containsKey(PAGINATION_PAGE_START)) {
+            return 1;
+        }
+        checkSpec(specExtension.containsKey(PAGINATION_PAGE_PARAM), "pageStart requires pageParam");
+        return switch (String.valueOf(map.get(PAGINATION_PAGE_START))) {
+            case "0" -> 0;
+            case "1" -> 1;
+            default -> throw new TrinoException(OPENAPI_INVALID_SPEC, "pageStart must be 0 or 1");
+        };
     }
 
     private static OptionalInt getOptionalInt(Object specExtension, String extensionName)

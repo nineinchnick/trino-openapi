@@ -1005,6 +1005,8 @@ paths:
 | Property             | Description                                                                                                                                         |
 | -------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `pageParam`          | Parameter with the page number; enables pagination                                                                                                  |
+| `pageStart`          | First page number, `0` or `1` (default). Requires `pageParam`                                                                                       |
+| `lastPagePath`       | Inclusive last page number. Requires `pageParam` and excludes `totalPagesPath`                                                                      |
 | `limitParam`         | Parameter with the page size                                                                                                                        |
 | `offsetParam`        | Parameter with the number of results to skip; enables [offset pagination](#offset-pagination)                                                       |
 | `resultsPath`        | JSON pointer to the results in the response, like `$response.body#/items`                                                                           |
@@ -1043,12 +1045,16 @@ the specification locally and edit it.
 ## Pagination
 
 The connector supports page number pagination: when `pageParam` is set and the
-query doesn't filter on the page number, it requests page 1, 2, and so on, until
+query doesn't filter on the page number, it requests pages 1, 2, and so on.
+With `pageStart: 0`, it requests pages 0, 1, and so on. An explicit page
+filter always uses the API's page number. Pagination stops when
 one of these happens:
 
 * a page is empty;
 * the number of results reaches the value at `totalResultsPath`;
 * the number of pages reaches the value at `totalPagesPath`;
+* the page number reaches `lastPagePath` (for example, pages 0 through 2
+  when `pageStart` is 0 and the server returns 2);
 * the boolean value at `hasMorePath` is `false`;
 * `maxPages` pages were requested;
 * the number of results reaches `maxResults`. Use it for servers that fail for
